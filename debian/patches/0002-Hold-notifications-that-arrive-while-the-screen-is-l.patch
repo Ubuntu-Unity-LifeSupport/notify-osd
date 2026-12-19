@@ -35,7 +35,7 @@ Assisted-by: Claude Code:claude-opus-5-5
  src/bubble.h      |  10 +
  src/dbus.c        |   5 +
  src/display.c     |  17 +-
- src/dnd.c         |  65 +++++++
+ src/dnd.c         |  66 +++++++
  src/dnd.h         |  12 ++
  src/held.c        | 545 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
  src/held.h        | 141 ++++++++++++++
@@ -44,7 +44,7 @@ Assisted-by: Claude Code:claude-opus-5-5
  src/stack.h       |   4 +
  tests/Makefile.am |  10 +-
  tests/test-held.c | 315 +++++++++++++++++++++++++++++++
- 20 files changed, 1574 insertions(+), 23 deletions(-)
+ 20 files changed, 1575 insertions(+), 23 deletions(-)
  create mode 100644 po/LINGUAS
  create mode 100644 po/Makevars
  create mode 100644 po/POTFILES.in
@@ -327,10 +327,18 @@ index 85aa3e6..8a84468 100644
  		self->list =
  			g_list_delete_link (self->list,
 diff --git a/src/dnd.c b/src/dnd.c
-index 5b9bacf..9c83f4d 100644
+index 5b9bacf..27f24ab 100644
 --- a/src/dnd.c
 +++ b/src/dnd.c
-@@ -160,6 +160,12 @@ get_screensaver_proxy (void)
+@@ -43,6 +43,7 @@
+ #include <libwnck/libwnck.h>
+ 
+ #include "dbus.h"
++#include "dnd.h"
+ 
+ static DBusGProxy *gsmgr = NULL;
+ static DBusGProxy *gscrsvr = NULL;
+@@ -160,6 +161,12 @@ get_screensaver_proxy (void)
  	return gscrsvr;
  }
  
@@ -343,7 +351,7 @@ index 5b9bacf..9c83f4d 100644
  gboolean
  dnd_is_screensaver_active ()
  {
-@@ -169,6 +175,10 @@ dnd_is_screensaver_active ()
+@@ -169,6 +176,10 @@ dnd_is_screensaver_active ()
  	if (! get_screensaver_proxy ())
  		return FALSE;
  
@@ -354,7 +362,7 @@ index 5b9bacf..9c83f4d 100644
  	dbus_g_proxy_call_with_timeout (
  		gscrsvr, "GetActive", 2000, &error,
  		G_TYPE_INVALID,
-@@ -186,9 +196,53 @@ dnd_is_screensaver_active ()
+@@ -186,9 +197,53 @@ dnd_is_screensaver_active ()
  	if (active)
  		g_debug ("Gnome screensaver is active");
  
@@ -408,7 +416,7 @@ index 5b9bacf..9c83f4d 100644
  static gboolean
  dnd_is_online_presence_dnd ()
  {
-@@ -226,6 +280,17 @@ dnd_has_one_fullscreen_window (void)
+@@ -226,6 +281,17 @@ dnd_has_one_fullscreen_window (void)
  	return result;
  }
  
