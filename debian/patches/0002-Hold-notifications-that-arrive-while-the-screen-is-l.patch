@@ -40,11 +40,11 @@ Assisted-by: Claude Code:claude-opus-5-5
  src/held.c        | 548 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
  src/held.h        | 141 ++++++++++++++
  src/main.c        |  11 ++
- src/stack.c       | 437 +++++++++++++++++++++++++++++++++++++++++--
+ src/stack.c       | 439 +++++++++++++++++++++++++++++++++++++++++--
  src/stack.h       |   7 +
  tests/Makefile.am |  10 +-
- tests/test-held.c | 315 +++++++++++++++++++++++++++++++
- 20 files changed, 1637 insertions(+), 23 deletions(-)
+ tests/test-held.c | 361 +++++++++++++++++++++++++++++++++++
+ 20 files changed, 1685 insertions(+), 23 deletions(-)
  create mode 100644 po/LINGUAS
  create mode 100644 po/Makevars
  create mode 100644 po/POTFILES.in
@@ -1197,7 +1197,7 @@ index 11de1e7..afaca3f 100644
  
  	stack_del (stack);
 diff --git a/src/stack.c b/src/stack.c
-index 2d239c5..80b84d0 100644
+index 2d239c5..6795e3d 100644
 --- a/src/stack.c
 +++ b/src/stack.c
 @@ -31,6 +31,7 @@
@@ -1232,7 +1232,7 @@ index 2d239c5..80b84d0 100644
  
  	/* chain up to the parent class */
  	G_OBJECT_CLASS (stack_parent_class)->finalize (gobject);
-@@ -287,6 +298,260 @@ value_changed_handler (Defaults* defaults,
+@@ -287,6 +298,261 @@ value_changed_handler (Defaults* defaults,
  
  #include "display.c"
  
@@ -1345,6 +1345,7 @@ index 2d239c5..80b84d0 100644
 +		  bubble_get_urgency (bubble),
 +		  bubble_is_append_allowed (bubble)) != id)
 +		dbus_send_close_signal ((gchar*) bubble_get_sender (bubble), id, 1);
++	held_expire (self->held);
 +
 +	self->list = g_list_delete_link (self->list,
 +					 find_entry_by_id (self, id));
@@ -1493,7 +1494,7 @@ index 2d239c5..80b84d0 100644
  /*-- public API --------------------------------------------------------------*/
  
  Stack*
-@@ -308,6 +573,8 @@ stack_new (Defaults* defaults,
+@@ -308,6 +574,8 @@ stack_new (Defaults* defaults,
  	this->next_id            = 1;
  	this->slots[SLOT_TOP]    = NULL;
  	this->slots[SLOT_BOTTOM] = NULL;
@@ -1502,7 +1503,7 @@ index 2d239c5..80b84d0 100644
  
  	/* hook up handler to act on changes of defaults/settings */
  	g_signal_connect (G_OBJECT (defaults),
-@@ -318,6 +585,14 @@ stack_new (Defaults* defaults,
+@@ -318,6 +586,14 @@ stack_new (Defaults* defaults,
  	return this;
  }
  
@@ -1517,7 +1518,7 @@ index 2d239c5..80b84d0 100644
  void
  stack_del (Stack* self)
  {
-@@ -407,12 +682,7 @@ stack_push_bubble (Stack*  self,
+@@ -407,12 +683,7 @@ stack_push_bubble (Stack*  self,
  
  	/* add bubble/id to stack */
  	if (notification_id == 0)
@@ -1531,7 +1532,7 @@ index 2d239c5..80b84d0 100644
  
  	// FIXME: migrate stack to use abstract notification object and don't
  	// keep heavy bubble objects around, at anyone time at max. only two
-@@ -559,7 +829,7 @@ _arm_forced_quit (gpointer data)
+@@ -559,7 +830,7 @@ _arm_forced_quit (gpointer data)
  	stack = STACK (data);
  
  	// only forcefully quit if the queue is empty
@@ -1540,7 +1541,7 @@ index 2d239c5..80b84d0 100644
  	{
  		gtk_main_quit ();
  
-@@ -570,6 +840,132 @@ _arm_forced_quit (gpointer data)
+@@ -570,6 +841,133 @@ _arm_forced_quit (gpointer data)
  	return TRUE;
  }
  
@@ -1665,6 +1666,7 @@ index 2d239c5..80b84d0 100644
 +	g_free (icon_name);
 +
 +	dbus_g_method_return (context, held_id);
++	held_expire (self->held);
 +	stack_start_held_poll (self);
 +
 +	return TRUE;
@@ -1673,7 +1675,7 @@ index 2d239c5..80b84d0 100644
  gboolean
  stack_notify_handler (Stack*                 self,
  		      const gchar*           app_name,
-@@ -629,9 +1025,17 @@ stack_notify_handler (Stack*                 self,
+@@ -629,9 +1027,17 @@ stack_notify_handler (Stack*                 self,
  		return TRUE;
  	}
  
@@ -1692,7 +1694,7 @@ index 2d239c5..80b84d0 100644
  
  	if (bubble)
  	{
-@@ -652,6 +1056,7 @@ stack_notify_handler (Stack*                 self,
+@@ -652,6 +1058,7 @@ stack_notify_handler (Stack*                 self,
  				   (gpointer) self);
  
  		bubble_set_sender (bubble, sender);
@@ -1700,7 +1702,7 @@ index 2d239c5..80b84d0 100644
  		bubble_set_id (bubble, id);
  	}
  
-@@ -818,17 +1223,8 @@ stack_notify_handler (Stack*                 self,
+@@ -818,17 +1225,8 @@ stack_notify_handler (Stack*                 self,
  
  	dbus_g_method_return (context, real_id);
  
@@ -1720,7 +1722,7 @@ index 2d239c5..80b84d0 100644
  
  	return TRUE;
  }
-@@ -842,6 +1238,9 @@ stack_close_notification_handler (Stack*   self,
+@@ -842,6 +1240,9 @@ stack_close_notification_handler (Stack*   self,
  		g_warning ("%s(): notification id == 0, likely wrong\n",
  			   G_STRFUNC);
  
@@ -1792,10 +1794,10 @@ index ec8919e..6764b6e 100644
  	$(top_srcdir)/src/apport.c				\
 diff --git a/tests/test-held.c b/tests/test-held.c
 new file mode 100644
-index 0000000..42d70c2
+index 0000000..bee81ed
 --- /dev/null
 +++ b/tests/test-held.c
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,361 @@
 +/*******************************************************************************
 +** test-held.c - unit tests for the list of notifications held while the
 +** screen is locked (src/held.c). GLib only: no display, no D-Bus.
@@ -2007,6 +2009,49 @@ index 0000000..42d70c2
 +}
 +
 +static void
++test_replace_refreshes_age (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "A", "a", "", FALSE);
++	f->now += HELD_MAX_AGE_US + 1;
++	g_assert_cmpuint (add (h, 1, 0, ":1.5", "A", "b", "", FALSE), ==, 1);
++	held_expire (h);
++	g_assert_nonnull (held_find (h, 1));
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_free (h);
++}
++
++static void
++test_append_refreshes_age (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Chat", "Anna", "hello", TRUE);
++	f->now += HELD_MAX_AGE_US + 1;
++	g_assert_cmpuint (add (h, 0, 2, ":1.5", "Chat", "Anna", "again", TRUE), ==, 1);
++	held_expire (h);
++	g_assert_nonnull (held_find (h, 1));
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_free (h);
++}
++
++static void
++test_discard_all_closes_reason_1 (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Mail", "a", "", FALSE);
++	add (h, 0, 2, ":1.6", "Chat", "b", "", FALSE);
++	held_discard_all (h);
++	g_assert_true (held_is_empty (h));
++	g_assert_cmpuint (f->closed->len, ==, 2);
++	g_assert_true (closed_has (f, ":1.5:1:1"));
++	g_assert_true (closed_has (f, ":1.6:2:1"));
++	held_free (h);
++}
++
++static void
 +test_client_close_reason_3 (Fixture* f, gconstpointer unused)
 +{
 +	Held* h = held_new (fake_clock, fake_close, f);
@@ -2104,6 +2149,9 @@ index 0000000..42d70c2
 +	T ("body-capped-on-utf8", test_body_capped_on_utf8);
 +	T ("cap-closes-oldest", test_cap_closes_oldest);
 +	T ("age-limit", test_age_limit);
++	T ("replace-refreshes-age", test_replace_refreshes_age);
++	T ("append-refreshes-age", test_append_refreshes_age);
++	T ("discard-all-closes-reason-1", test_discard_all_closes_reason_1);
 +	T ("client-close-reason-3", test_client_close_reason_3);
 +	T ("carried-tallies-force-summary", test_carried_tallies_force_summary);
 +	T ("summary-text", test_summary_text);
