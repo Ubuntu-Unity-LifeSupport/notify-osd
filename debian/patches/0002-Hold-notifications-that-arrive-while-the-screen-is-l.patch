@@ -37,14 +37,14 @@ Assisted-by: Claude Code:claude-opus-5-5
  src/display.c     |  17 +-
  src/dnd.c         |  66 +++++++
  src/dnd.h         |  12 ++
- src/held.c        | 545 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/held.c        | 548 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
  src/held.h        | 141 ++++++++++++++
- src/main.c        |   9 +
- src/stack.c       | 383 ++++++++++++++++++++++++++++++++++++--
- src/stack.h       |   4 +
+ src/main.c        |  11 ++
+ src/stack.c       | 437 +++++++++++++++++++++++++++++++++++++++++--
+ src/stack.h       |   7 +
  tests/Makefile.am |  10 +-
  tests/test-held.c | 315 +++++++++++++++++++++++++++++++
- 20 files changed, 1575 insertions(+), 23 deletions(-)
+ 20 files changed, 1637 insertions(+), 23 deletions(-)
  create mode 100644 po/LINGUAS
  create mode 100644 po/Makevars
  create mode 100644 po/POTFILES.in
@@ -295,7 +295,7 @@ index fc1af3f..19ae905 100644
  				       "org.freedesktop.Notifications",
  				       "NotificationClosed");
 diff --git a/src/display.c b/src/display.c
-index 85aa3e6..8a84468 100644
+index 85aa3e6..353bc31 100644
 --- a/src/display.c
 +++ b/src/display.c
 @@ -297,11 +297,26 @@ stack_layout (Stack* self)
@@ -321,7 +321,7 @@ index 85aa3e6..8a84468 100644
  	{
  		guint id = bubble_get_id (bubble);
  
-+		dbus_send_close_signal ((gchar*) bubble_get_sender (bubble), id, 1);
++		stack_close_later (bubble_get_sender (bubble), id);
 +
  		/* find entry in list corresponding to id and remove it */
  		self->list =
@@ -459,10 +459,10 @@ index ff9da11..dd73cdd 100644
  #endif /* __DND_H */
 diff --git a/src/held.c b/src/held.c
 new file mode 100644
-index 0000000..c4e8579
+index 0000000..3a37e77
 --- /dev/null
 +++ b/src/held.c
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,548 @@
 +/*******************************************************************************
 +**3456789 123456789 123456789 123456789 123456789 123456789 123456789 123456789
 +**      10        20        30        40        50        60        70        80
@@ -771,12 +771,15 @@ index 0000000..c4e8579
 +			return e->id;
 +		}
 +
++		g_warn_if_fail (new_id != 0);
 +		held_send_close (self, e, HELD_REASON_EXPIRED);
 +		e->id = new_id;
 +		held_set_content (e, body, icon, pixbuf, pixbuf_free,
 +				  icon_only, urgency, append);
 +		return e->id;
 +	}
++
++	g_warn_if_fail (new_id != 0);
 +
 +	e = g_new0 (HeldEntry, 1);
 +	e->id = new_id;
@@ -1156,7 +1159,7 @@ index 0000000..372e346
 +
 +#endif /* __HELD_H */
 diff --git a/src/main.c b/src/main.c
-index 11de1e7..463da88 100644
+index 11de1e7..afaca3f 100644
 --- a/src/main.c
 +++ b/src/main.c
 @@ -26,8 +26,13 @@
@@ -1184,8 +1187,17 @@ index 11de1e7..463da88 100644
  	/* Init some theme/icon stuff */
  	gtk_icon_theme_append_search_path(gtk_icon_theme_get_default(),
  	                                  ICONS_DIR);
+@@ -85,6 +94,8 @@ main (int    argc,
+ 					     DBUS_PATH,
+ 					     G_OBJECT (stack));
+ 
++	stack_watch_screen_lock (stack);
++
+ 	gtk_main ();
+ 
+ 	stack_del (stack);
 diff --git a/src/stack.c b/src/stack.c
-index 2d239c5..d359114 100644
+index 2d239c5..80b84d0 100644
 --- a/src/stack.c
 +++ b/src/stack.c
 @@ -31,6 +31,7 @@
@@ -1196,20 +1208,21 @@ index 2d239c5..d359114 100644
  #include "dbus.h"
  #include <dbus/dbus-glib-lowlevel.h>
  #include <glib-object.h>
-@@ -47,6 +48,12 @@ G_DEFINE_TYPE (Stack, stack, G_TYPE_OBJECT);
+@@ -47,6 +48,13 @@ G_DEFINE_TYPE (Stack, stack, G_TYPE_OBJECT);
  
  /* fwd declaration */
  void close_handler (GObject* n, Stack*  stack);
 +gboolean _arm_forced_quit (gpointer data);
 +static void stack_hold_bubble (Stack* self, Bubble* bubble);
 +static void stack_fold_summary (Stack* self, Bubble* bubble);
++static void stack_close_later (const gchar* sender, guint id);
 +
 +#define HELD_SUMMARY_KEY "notify-osd-held-summary"
 +#define HELD_POLL_SECONDS 60
  
  /*-- internal API ------------------------------------------------------------*/
  
-@@ -77,6 +84,9 @@ stack_finalize (GObject* gobject)
+@@ -77,6 +85,9 @@ stack_finalize (GObject* gobject)
  		g_object_unref (STACK(gobject)->defaults);
  	if (STACK(gobject)->observer != NULL)
  		g_object_unref (STACK(gobject)->observer);
@@ -1219,11 +1232,45 @@ index 2d239c5..d359114 100644
  
  	/* chain up to the parent class */
  	G_OBJECT_CLASS (stack_parent_class)->finalize (gobject);
-@@ -287,6 +297,225 @@ value_changed_handler (Defaults* defaults,
+@@ -287,6 +298,260 @@ value_changed_handler (Defaults* defaults,
  
  #include "display.c"
  
 +/*-- notifications held while the screen is locked ---------------------------*/
++
++typedef struct
++{
++	gchar* sender;
++	guint  id;
++} CloseLater;
++
++static gboolean
++close_later_cb (gpointer data)
++{
++	CloseLater* c = data;
++
++	dbus_send_close_signal (c->sender, c->id, 1);
++	g_free (c->sender);
++	g_free (c);
++
++	return FALSE;
++}
++
++/* NotificationClosed after the Notify reply that gave the client the id */
++static void
++stack_close_later (const gchar* sender,
++		   guint        id)
++{
++	CloseLater* c;
++
++	if (sender == NULL)
++		return;
++
++	c = g_new0 (CloseLater, 1);
++	c->sender = g_strdup (sender);
++	c->id = id;
++	g_idle_add (close_later_cb, c);
++}
 +
 +static gint64
 +held_clock_boottime (gpointer data)
@@ -1286,7 +1333,7 @@ index 2d239c5..d359114 100644
 +	GdkPixbuf* pixbuf = bubble_get_icon_pixbuf (bubble);
 +	guint      id = bubble_get_id (bubble);
 +
-+	held_add (self->held, 0, id,
++	if (held_add (self->held, 0, id,
 +		  bubble_get_sender (bubble),
 +		  bubble_get_app_name (bubble),
 +		  bubble_get_title (bubble),
@@ -1296,7 +1343,8 @@ index 2d239c5..d359114 100644
 +		  pixbuf ? g_object_unref : NULL,
 +		  bubble_is_icon_only (bubble),
 +		  bubble_get_urgency (bubble),
-+		  bubble_is_append_allowed (bubble));
++		  bubble_is_append_allowed (bubble)) != id)
++		dbus_send_close_signal ((gchar*) bubble_get_sender (bubble), id, 1);
 +
 +	self->list = g_list_delete_link (self->list,
 +					 find_entry_by_id (self, id));
@@ -1445,18 +1493,31 @@ index 2d239c5..d359114 100644
  /*-- public API --------------------------------------------------------------*/
  
  Stack*
-@@ -308,6 +537,10 @@ stack_new (Defaults* defaults,
+@@ -308,6 +573,8 @@ stack_new (Defaults* defaults,
  	this->next_id            = 1;
  	this->slots[SLOT_TOP]    = NULL;
  	this->slots[SLOT_BOTTOM] = NULL;
 +	this->held               = held_new (held_clock_boottime,
 +					     held_close_cb, this);
-+
-+	dnd_watch_screen_lock (on_screen_lock_changed, this);
  
  	/* hook up handler to act on changes of defaults/settings */
  	g_signal_connect (G_OBJECT (defaults),
-@@ -407,12 +640,7 @@ stack_push_bubble (Stack*  self,
+@@ -318,6 +585,14 @@ stack_new (Defaults* defaults,
+ 	return this;
+ }
+ 
++/* call after the service name is registered: the screensaver proxy shares
++ * the service's connection */
++void
++stack_watch_screen_lock (Stack* self)
++{
++	dnd_watch_screen_lock (on_screen_lock_changed, self);
++}
++
+ void
+ stack_del (Stack* self)
+ {
+@@ -407,12 +682,7 @@ stack_push_bubble (Stack*  self,
  
  	/* add bubble/id to stack */
  	if (notification_id == 0)
@@ -1470,7 +1531,7 @@ index 2d239c5..d359114 100644
  
  	// FIXME: migrate stack to use abstract notification object and don't
  	// keep heavy bubble objects around, at anyone time at max. only two
-@@ -559,7 +787,7 @@ _arm_forced_quit (gpointer data)
+@@ -559,7 +829,7 @@ _arm_forced_quit (gpointer data)
  	stack = STACK (data);
  
  	// only forcefully quit if the queue is empty
@@ -1479,7 +1540,7 @@ index 2d239c5..d359114 100644
  	{
  		gtk_main_quit ();
  
-@@ -570,6 +798,120 @@ _arm_forced_quit (gpointer data)
+@@ -570,6 +840,132 @@ _arm_forced_quit (gpointer data)
  	return TRUE;
  }
  
@@ -1537,6 +1598,14 @@ index 2d239c5..d359114 100644
 +	synchronous = hint_is_string (hints, "x-canonical-private-synchronous",
 +				      "synchronous");
 +
++	if (urgency < 2 && !synchronous)
++		locked = dnd_is_screen_locked ();
++	else
++		locked = !held_is_empty (self->held) && dnd_is_screen_locked ();
++
++	if (!locked && !held_is_empty (self->held))
++		stack_release_held (self);
++
 +	held = held_find (self->held, *id);
 +	if (held && g_strcmp0 (held->sender, sender) != 0)
 +	{
@@ -1544,13 +1613,12 @@ index 2d239c5..d359114 100644
 +		held = NULL;
 +	}
 +
-+	if (!dnd_is_screen_locked ())
-+		stack_release_held (self);
++	if (urgency >= 2 || synchronous)
++		locked = FALSE;
 +
-+	locked = urgency < 2 && !synchronous && dnd_is_screen_locked ();
 +	if (!locked)
 +	{
-+		if (held && held_find (self->held, *id))
++		if (held)
 +			held_forget (self->held, *id);
 +		return FALSE;
 +	}
@@ -1574,7 +1642,12 @@ index 2d239c5..d359114 100644
 +	if (pixbuf && (gdk_pixbuf_get_width (pixbuf) > 64
 +		       || gdk_pixbuf_get_height (pixbuf) > 64))
 +	{
-+		GdkPixbuf* scaled = gdk_pixbuf_scale_simple (pixbuf, 48, 48,
++		gint       w = gdk_pixbuf_get_width (pixbuf);
++		gint       h = gdk_pixbuf_get_height (pixbuf);
++		gint       side = 64;
++		GdkPixbuf* scaled = gdk_pixbuf_scale_simple (pixbuf,
++							     w >= h ? side : MAX (1, w * side / h),
++							     h >= w ? side : MAX (1, h * side / w),
 +							     GDK_INTERP_BILINEAR);
 +		g_object_unref (pixbuf);
 +		pixbuf = scaled;
@@ -1600,7 +1673,7 @@ index 2d239c5..d359114 100644
  gboolean
  stack_notify_handler (Stack*                 self,
  		      const gchar*           app_name,
-@@ -629,9 +971,17 @@ stack_notify_handler (Stack*                 self,
+@@ -629,9 +1025,17 @@ stack_notify_handler (Stack*                 self,
  		return TRUE;
  	}
  
@@ -1619,7 +1692,7 @@ index 2d239c5..d359114 100644
  
  	if (bubble)
  	{
-@@ -652,6 +1002,7 @@ stack_notify_handler (Stack*                 self,
+@@ -652,6 +1056,7 @@ stack_notify_handler (Stack*                 self,
  				   (gpointer) self);
  
  		bubble_set_sender (bubble, sender);
@@ -1627,7 +1700,7 @@ index 2d239c5..d359114 100644
  		bubble_set_id (bubble, id);
  	}
  
-@@ -818,17 +1169,8 @@ stack_notify_handler (Stack*                 self,
+@@ -818,17 +1223,8 @@ stack_notify_handler (Stack*                 self,
  
  	dbus_g_method_return (context, real_id);
  
@@ -1647,7 +1720,7 @@ index 2d239c5..d359114 100644
  
  	return TRUE;
  }
-@@ -842,6 +1184,9 @@ stack_close_notification_handler (Stack*   self,
+@@ -842,6 +1238,9 @@ stack_close_notification_handler (Stack*   self,
  		g_warning ("%s(): notification id == 0, likely wrong\n",
  			   G_STRFUNC);
  
@@ -1658,7 +1731,7 @@ index 2d239c5..d359114 100644
  
  	// exit but pretend it's ok, for applications
 diff --git a/src/stack.h b/src/stack.h
-index bd7acaf..c923ba2 100644
+index bd7acaf..17f53bb 100644
 --- a/src/stack.h
 +++ b/src/stack.h
 @@ -36,6 +36,7 @@
@@ -1679,6 +1752,16 @@ index bd7acaf..c923ba2 100644
  };
  
  /* class structure */
+@@ -88,6 +92,9 @@ stack_new (Defaults* defaults,
+ void
+ stack_del (Stack* self);
+ 
++void
++stack_watch_screen_lock (Stack* self);
++
+ guint
+ stack_push_bubble (Stack*  self,
+ 		   Bubble* bubble);
 diff --git a/tests/Makefile.am b/tests/Makefile.am
 index ec8919e..6764b6e 100644
 --- a/tests/Makefile.am
