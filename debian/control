@@ -3,7 +3,9 @@ Section: x11
 Priority: optional
 Maintainer: Debian QA Group <packages@qa.debian.org>
 Build-Depends:
+ autopoint,
  debhelper-compat (= 13),
+ gettext,
  gnome-common,
  intltool,
  libdbus-1-dev (>= 0.36),

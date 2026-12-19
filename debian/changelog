@@ -1,3 +1,17 @@
+notify-osd (0.9.35+20.04.20191129-3+unity1) resolute; urgency=medium
+
+  * Hold notifications that arrive while the screen is locked, instead of
+    discarding them. After unlock, one held notification is shown as
+    itself and two or more as one summary bubble; critical notifications
+    are shown at once as before. Every held notification that is not
+    shown gets a NotificationClosed signal, as do those still discarded
+    for the other do-not-disturb reasons (UNITY-20261214-004).
+  * debian/rules: run the new GLib-only test-held unit test at build time.
+  * debian/control: Build-Depends on autopoint and gettext for the new
+    translation of the summary bubble.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 19 Dec 2026 15:33:41 +0000
+
 notify-osd (0.9.35+20.04.20191129-3) unstable; urgency=medium
 
   * QA upload.

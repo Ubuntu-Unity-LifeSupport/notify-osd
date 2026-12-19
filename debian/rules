@@ -20,8 +20,12 @@ export DPKG_GENSYMBOLS_CHECK_LEVEL=4
 override_dh_autoreconf:
 	NOCONFIGURE=1 dh_autoreconf ./autogen.sh
 
-# tests require being run against a system install
+# test-modules requires a system install, a display and D-Bus; test-held
+# needs only GLib
 override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) -C tests check TESTS=test-held
+endif
 
 execute_after_dh_install:
 	rm debian/notify-osd/usr/share/dbus-1/services/org.freedesktop.Notifications.service

@@ -1,0 +1,2022 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 19 Dec 2026 15:33:27 +0000
+Subject: Hold notifications that arrive while the screen is locked
+
+A non-critical notification that arrived while org.gnome.ScreenSaver
+reported the screen blanked or locked was discarded in stack_layout(),
+without a NotificationClosed signal, and was never seen.
+
+Hold such notifications instead (src/held.c, GLib only). Updates by the
+same sender replace a held one; repeats of the same sender, application
+and summary collapse into one entry. Entries are capped at 50 and expire
+after 4 hours. When the screen is unlocked (ActiveChanged, or GetActive
+seen false), one held notification is shown as itself, and two or more
+as one summary bubble naming the senders, never as a burst. Every held
+id that is not shown gets NotificationClosed (reason 1, or 3 after
+CloseNotification). Critical and synchronous notifications, and the
+other do-not-disturb reasons, are unchanged, except that a notification
+they discard now gets NotificationClosed too.
+
+Ids are allocated over shown and held notifications, the forced-quit
+work-around also waits for the held list, and the summary's two strings
+are translated (gettext, Russian).
+
+Forwarded: no
+Assisted-by: Claude Code:claude-opus-5-5
+---
+ Makefile.am       |   2 +-
+ configure.in      |   7 +
+ po/LINGUAS        |   1 +
+ po/Makevars       |  14 ++
+ po/POTFILES.in    |   1 +
+ po/ru.po          |  23 +++
+ src/Makefile.am   |   3 +
+ src/bubble.c      |  30 +++
+ src/bubble.h      |  10 +
+ src/dbus.c        |   5 +
+ src/display.c     |  17 +-
+ src/dnd.c         |  65 +++++++
+ src/dnd.h         |  12 ++
+ src/held.c        | 545 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/held.h        | 141 ++++++++++++++
+ src/main.c        |   9 +
+ src/stack.c       | 383 ++++++++++++++++++++++++++++++++++++--
+ src/stack.h       |   4 +
+ tests/Makefile.am |  10 +-
+ tests/test-held.c | 315 +++++++++++++++++++++++++++++++
+ 20 files changed, 1574 insertions(+), 23 deletions(-)
+ create mode 100644 po/LINGUAS
+ create mode 100644 po/Makevars
+ create mode 100644 po/POTFILES.in
+ create mode 100644 po/ru.po
+ create mode 100644 src/held.c
+ create mode 100644 src/held.h
+ create mode 100644 tests/test-held.c
+
+diff --git a/Makefile.am b/Makefile.am
+index b09eda1..55745f0 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -1,6 +1,6 @@
+ EXTRA_DIST = icons
+ 
+-SUBDIRS = src tests data examples
++SUBDIRS = po src tests data examples
+ 
+ test:		check
+ tests:		check
+diff --git a/configure.in b/configure.in
+index fd9cf4b..cf171d8 100644
+--- a/configure.in
++++ b/configure.in
+@@ -23,6 +23,12 @@ AC_PROG_INSTALL
+ #
+ PKG_PROG_PKG_CONFIG
+ 
++GETTEXT_PACKAGE=notify-osd
++AC_SUBST(GETTEXT_PACKAGE)
++AC_DEFINE_UNQUOTED(GETTEXT_PACKAGE, "$GETTEXT_PACKAGE", [The gettext domain])
++AM_GNU_GETTEXT_VERSION([0.21])
++AM_GNU_GETTEXT([external])
++
+ #
+ # use all the GSettings-magic
+ #
+@@ -156,6 +162,7 @@ AS_IF([test "x$enable_deprecations" = xno],
+ 
+ AC_OUTPUT([
+ Makefile
++po/Makefile.in
+ src/Makefile
+ tests/Makefile
+ examples/Makefile
+diff --git a/po/LINGUAS b/po/LINGUAS
+new file mode 100644
+index 0000000..562ba4c
+--- /dev/null
++++ b/po/LINGUAS
+@@ -0,0 +1 @@
++ru
+diff --git a/po/Makevars b/po/Makevars
+new file mode 100644
+index 0000000..2264615
+--- /dev/null
++++ b/po/Makevars
+@@ -0,0 +1,14 @@
++# Makevars for notify-osd's message catalogue (gettext po/ directory).
++DOMAIN = $(PACKAGE)
++subdir = po
++top_builddir = ..
++XGETTEXT_OPTIONS = --keyword=_ --keyword=N_ --keyword=ngettext:1,2 --from-code=UTF-8
++COPYRIGHT_HOLDER =
++PACKAGE_GNU = no
++MSGID_BUGS_ADDRESS = https://github.com/Ubuntu-Unity-LifeSupport/notify-osd/issues
++EXTRA_LOCALE_CATEGORIES =
++USE_MSGCTXT = no
++MSGMERGE_OPTIONS =
++MSGINIT_OPTIONS =
++PO_DEPENDS_ON_POT = no
++DIST_DEPENDS_ON_UPDATE_PO = no
+diff --git a/po/POTFILES.in b/po/POTFILES.in
+new file mode 100644
+index 0000000..05e0839
+--- /dev/null
++++ b/po/POTFILES.in
+@@ -0,0 +1 @@
++src/held.c
+diff --git a/po/ru.po b/po/ru.po
+new file mode 100644
+index 0000000..3541b7b
+--- /dev/null
++++ b/po/ru.po
+@@ -0,0 +1,23 @@
++# Russian translation of notify-osd's own messages.
++# This file is distributed under the same license as the notify-osd package.
++msgid ""
++msgstr ""
++"Project-Id-Version: notify-osd\n"
++"Report-Msgid-Bugs-To: https://github.com/Ubuntu-Unity-LifeSupport/notify-osd/issues\n"
++"POT-Creation-Date: 2026-12-19 15:30+0000\n"
++"PO-Revision-Date: 2026-12-19 15:30+0000\n"
++"Last-Translator: Ubuntu Unity Life Support <mihail.rozshko@gmail.com>\n"
++"Language-Team: Russian\n"
++"Language: ru\n"
++"MIME-Version: 1.0\n"
++"Content-Type: text/plain; charset=UTF-8\n"
++"Content-Transfer-Encoding: 8bit\n"
++"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
++
++#: src/held.c
++#, c-format
++msgid "%d notification while the screen was locked"
++msgid_plural "%d notifications while the screen was locked"
++msgstr[0] "%d уведомление, пока экран был заблокирован"
++msgstr[1] "%d уведомления, пока экран был заблокирован"
++msgstr[2] "%d уведомлений, пока экран был заблокирован"
+diff --git a/src/Makefile.am b/src/Makefile.am
+index 1a5d8b8..41853b7 100644
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -22,6 +22,7 @@ notify_osd_sources =		\
+ 	main.c			\
+ 	observer.c		\
+ 	stack.c			\
++	held.c			\
+ 	dbus.c			\
+ 	dnd.c			\
+ 	apport.c		\
+@@ -51,6 +52,7 @@ notify_osd_headers =				\
+ 	notification.h				\
+ 	observer.h				\
+ 	stack.h					\
++	held.h					\
+ 	stack-glue.h				\
+ 	dbus.h					\
+ 	dnd.h					\
+@@ -93,6 +95,7 @@ notify_osd_LDADD =			\
+ 
+ notify_osd_CFLAGS = 		\
+ 	-DDATADIR=\""$(datadir)"\" \
++	-DLOCALEDIR=\""$(localedir)"\" \
+ 	$(GTK_CFLAGS) 		\
+ 	$(NOTIFY_OSD_CFLAGS)	\
+ 	$(GLIB_CFLAGS) 		\
+diff --git a/src/bubble.c b/src/bubble.c
+index 92497a2..538a67d 100644
+--- a/src/bubble.c
++++ b/src/bubble.c
+@@ -88,6 +88,7 @@ struct _BubblePrivate {
+ 	GdkPixbuf*       icon_pixbuf;
+ 	gint             value; // "empty": -2, valid range: -1..101, -1/101 trigger "over/undershoot"-effect
+ 	gchar*           sender;
++	gchar*           app_name;
+ 	guint            timeout;
+ 	guint            urgency;
+ 	//notification_t* notification;
+@@ -1966,6 +1967,8 @@ bubble_dispose (GObject* gobject)
+ 		priv->sender = NULL;
+ 	}
+ 
++	g_clear_pointer (&priv->app_name, g_free);
++
+ 	if (priv->icon_pixbuf)
+ 	{
+ 		g_object_unref (priv->icon_pixbuf);
+@@ -2071,6 +2074,7 @@ bubble_init (Bubble* self)
+ 	priv->value                      = -2;
+ 	priv->synchronous                = NULL;
+ 	priv->sender                     = NULL;
++	priv->app_name                   = NULL;
+ 	priv->draw_handler_id            = 0;
+ 	priv->pointer_update_id          = 0;
+ }
+@@ -3585,6 +3589,24 @@ bubble_set_sender (Bubble *self,
+ 	priv->sender = g_strdup (sender);
+ }
+ 
++void
++bubble_set_app_name (Bubble*      self,
++		     const gchar* app_name)
++{
++	g_return_if_fail (IS_BUBBLE (self));
++
++	g_free (self->priv->app_name);
++	self->priv->app_name = g_strdup (app_name);
++}
++
++const gchar*
++bubble_get_app_name (Bubble* self)
++{
++	g_return_val_if_fail (IS_BUBBLE (self), NULL);
++
++	return self->priv->app_name;
++}
++
+ gboolean
+ bubble_is_synchronous (Bubble *self)
+ {
+@@ -3711,6 +3733,14 @@ bubble_set_icon_only (Bubble*  self,
+ 	self->priv->icon_only = allowed;
+ }
+ 
++gboolean
++bubble_is_icon_only (Bubble* self)
++{
++	g_return_val_if_fail (IS_BUBBLE (self), FALSE);
++
++	return self->priv->icon_only;
++}
++
+ void
+ bubble_set_append (Bubble*  self,
+ 		   gboolean allowed)
+diff --git a/src/bubble.h b/src/bubble.h
+index 2c9a14c..771d787 100644
+--- a/src/bubble.h
++++ b/src/bubble.h
+@@ -216,6 +216,13 @@ void
+ bubble_set_sender (Bubble *self,
+ 		   const gchar *sender);
+ 
++void
++bubble_set_app_name (Bubble*      self,
++		     const gchar* app_name);
++
++const gchar*
++bubble_get_app_name (Bubble* self);
++
+ gboolean
+ bubble_is_urgent (Bubble *self);
+ 
+@@ -244,6 +251,9 @@ void
+ bubble_set_icon_only (Bubble*  self,
+ 		      gboolean allowed);
+ 
++gboolean
++bubble_is_icon_only (Bubble* self);
++
+ void
+ bubble_set_append (Bubble*  self,
+ 		   gboolean allowed);
+diff --git a/src/dbus.c b/src/dbus.c
+index fc1af3f..19ae905 100644
+--- a/src/dbus.c
++++ b/src/dbus.c
+@@ -106,6 +106,11 @@ dbus_send_close_signal (gchar *dest,
+ {
+ 	DBusMessage *msg;
+ 
++	/* a notification without a sender (the held-notifications summary)
++	 * has nobody to tell */
++	if (dest == NULL)
++		return;
++
+ 	msg = dbus_message_new_signal ("/org/freedesktop/Notifications",
+ 				       "org.freedesktop.Notifications",
+ 				       "NotificationClosed");
+diff --git a/src/display.c b/src/display.c
+index 85aa3e6..8a84468 100644
+--- a/src/display.c
++++ b/src/display.c
+@@ -297,11 +297,26 @@ stack_layout (Stack* self)
+ 		   notifications waiting in the queue */
+ 		return FALSE;
+ 
+-	if (dnd_dont_disturb_user ()
++	if (! bubble_is_urgent (bubble) && dnd_is_screen_locked ())
++	{
++		if (g_object_get_data (G_OBJECT (bubble), HELD_SUMMARY_KEY))
++			stack_fold_summary (self, bubble);
++		else
++			stack_hold_bubble (self, bubble);
++
++		/* loop, in case there are other bubbles to hold */
++		stack_layout (self);
++
++		return FALSE;
++	}
++
++	if (dnd_dont_disturb_user_unlocked ()
+ 	    && (! bubble_is_urgent (bubble)))
+ 	{
+ 		guint id = bubble_get_id (bubble);
+ 
++		dbus_send_close_signal ((gchar*) bubble_get_sender (bubble), id, 1);
++
+ 		/* find entry in list corresponding to id and remove it */
+ 		self->list =
+ 			g_list_delete_link (self->list,
+diff --git a/src/dnd.c b/src/dnd.c
+index 5b9bacf..9c83f4d 100644
+--- a/src/dnd.c
++++ b/src/dnd.c
+@@ -160,6 +160,12 @@ get_screensaver_proxy (void)
+ 	return gscrsvr;
+ }
+ 
++/* GetActive is asked once per layout and Notify, not once per caller */
++#define SCREENSAVER_CACHE_US (100 * 1000)
++
++static gint64   screensaver_checked = 0;
++static gboolean screensaver_active = FALSE;
++
+ gboolean
+ dnd_is_screensaver_active ()
+ {
+@@ -169,6 +175,10 @@ dnd_is_screensaver_active ()
+ 	if (! get_screensaver_proxy ())
+ 		return FALSE;
+ 
++	if (screensaver_checked != 0
++	    && g_get_monotonic_time () - screensaver_checked < SCREENSAVER_CACHE_US)
++		return screensaver_active;
++
+ 	dbus_g_proxy_call_with_timeout (
+ 		gscrsvr, "GetActive", 2000, &error,
+ 		G_TYPE_INVALID,
+@@ -186,9 +196,53 @@ dnd_is_screensaver_active ()
+ 	if (active)
+ 		g_debug ("Gnome screensaver is active");
+ 
++	screensaver_active = active;
++	screensaver_checked = g_get_monotonic_time ();
++
+ 	return active;
+ }
+ 
++/* org.gnome.ScreenSaver's GetActive is true while the screen is blanked or
++ * locked */
++gboolean
++dnd_is_screen_locked (void)
++{
++	return dnd_is_screensaver_active ();
++}
++
++static DndActiveChangedFunc active_changed_func = NULL;
++static gpointer             active_changed_data = NULL;
++
++static void
++on_active_changed (DBusGProxy* proxy,
++		   gboolean    active,
++		   gpointer    data)
++{
++	screensaver_active = active;
++	screensaver_checked = g_get_monotonic_time ();
++
++	if (active_changed_func)
++		active_changed_func (active, active_changed_data);
++}
++
++/* the proxy is bound to the name, so only the current locker's signal
++ * arrives */
++void
++dnd_watch_screen_lock (DndActiveChangedFunc func,
++		       gpointer             data)
++{
++	if (! get_screensaver_proxy ())
++		return;
++
++	active_changed_func = func;
++	active_changed_data = data;
++	dbus_g_proxy_add_signal (gscrsvr, "ActiveChanged",
++				 G_TYPE_BOOLEAN, G_TYPE_INVALID);
++	dbus_g_proxy_connect_signal (gscrsvr, "ActiveChanged",
++				     G_CALLBACK (on_active_changed),
++				     NULL, NULL);
++}
++
+ static gboolean
+ dnd_is_online_presence_dnd ()
+ {
+@@ -226,6 +280,17 @@ dnd_has_one_fullscreen_window (void)
+ 	return result;
+ }
+ 
++/* do not disturb for any reason but a blanked or locked screen */
++gboolean
++dnd_dont_disturb_user_unlocked (void)
++{
++	return (dnd_is_online_presence_dnd()
++		|| dnd_is_xscreensaver_active()
++		|| dnd_is_idle_inhibited()
++		|| dnd_has_one_fullscreen_window()
++		);
++}
++
+ /* Tries to determine whether the user is in "do not disturb" mode */
+ gboolean
+ dnd_dont_disturb_user (void)
+diff --git a/src/dnd.h b/src/dnd.h
+index ff9da11..dd73cdd 100644
+--- a/src/dnd.h
++++ b/src/dnd.h
+@@ -47,6 +47,18 @@ dnd_is_screensaver_active (void);
+ gboolean
+ dnd_has_one_fullscreen_window (void);
+ 
++gboolean
++dnd_is_screen_locked (void);
++
++gboolean
++dnd_dont_disturb_user_unlocked (void);
++
++typedef void (*DndActiveChangedFunc) (gboolean active, gpointer data);
++
++void
++dnd_watch_screen_lock (DndActiveChangedFunc func,
++		       gpointer             data);
++
+ G_END_DECLS
+ 
+ #endif /* __DND_H */
+diff --git a/src/held.c b/src/held.c
+new file mode 100644
+index 0000000..c4e8579
+--- /dev/null
++++ b/src/held.c
+@@ -0,0 +1,545 @@
++/*******************************************************************************
++**3456789 123456789 123456789 123456789 123456789 123456789 123456789 123456789
++**      10        20        30        40        50        60        70        80
++**
++** notify-osd
++**
++** held.c - notifications held while the screen is locked
++**
++** Non-critical notifications that arrive while the screen is blanked or
++** locked are held here instead of being discarded. At unlock, one held
++** notification is shown as itself; two or more as one summary bubble. Every
++** id that is not shown gets a NotificationClosed through the close callback.
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++**
++*******************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#ifndef GETTEXT_PACKAGE
++#define GETTEXT_PACKAGE "notify-osd"
++#endif
++
++#include <string.h>
++#include <glib/gi18n-lib.h>
++
++#include "held.h"
++
++struct _Held
++{
++	GList*        entries;	/* HeldEntry*, oldest first */
++	GList*        carried;	/* HeldTally*, folded back from a summary */
++	HeldClockFunc clock;
++	HeldCloseFunc close;
++	gpointer      user_data;
++};
++
++static gchar*
++held_strdup_capped (const gchar* text,
++		    gsize        max)
++{
++	const gchar* cut;
++
++	if (text == NULL)
++		return g_strdup ("");
++
++	if (strlen (text) <= max)
++		return g_strdup (text);
++
++	cut = g_utf8_find_prev_char (text, text + max + 1);
++	if (cut == NULL)
++		return g_strdup ("");
++
++	return g_strndup (text, cut - text);
++}
++
++static gint64
++held_now (Held* self)
++{
++	return self->clock (self->user_data);
++}
++
++static void
++held_send_close (Held*      self,
++		 HeldEntry* entry,
++		 guint      reason)
++{
++	if (self->close)
++		self->close (entry->sender, entry->id, reason, self->user_data);
++}
++
++void
++held_entry_free (HeldEntry* entry)
++{
++	if (entry == NULL)
++		return;
++
++	g_free (entry->sender);
++	g_free (entry->app_name);
++	g_free (entry->summary);
++	g_free (entry->body);
++	g_free (entry->icon);
++	if (entry->pixbuf && entry->pixbuf_free)
++		entry->pixbuf_free (entry->pixbuf);
++	g_free (entry);
++}
++
++static void
++held_tally_free (HeldTally* tally)
++{
++	g_free (tally->app_name);
++	g_free (tally);
++}
++
++void
++held_tallies_free (GList* tallies)
++{
++	g_list_free_full (tallies, (GDestroyNotify) held_tally_free);
++}
++
++GList*
++held_tallies_copy (GList* tallies)
++{
++	GList* copy = NULL;
++
++	for (GList* l = tallies; l; l = l->next)
++	{
++		HeldTally* t = l->data;
++		HeldTally* c = g_new0 (HeldTally, 1);
++
++		c->app_name = g_strdup (t->app_name);
++		c->count = t->count;
++		c->last = t->last;
++		copy = g_list_append (copy, c);
++	}
++
++	return copy;
++}
++
++guint
++held_tallies_total (GList* tallies)
++{
++	guint total = 0;
++
++	for (GList* l = tallies; l; l = l->next)
++		total += ((HeldTally*) l->data)->count;
++
++	return total;
++}
++
++Held*
++held_new (HeldClockFunc clock,
++	  HeldCloseFunc close,
++	  gpointer      user_data)
++{
++	Held* self = g_new0 (Held, 1);
++
++	self->clock = clock;
++	self->close = close;
++	self->user_data = user_data;
++
++	return self;
++}
++
++void
++held_free (Held* self)
++{
++	if (self == NULL)
++		return;
++
++	g_list_free_full (self->entries, (GDestroyNotify) held_entry_free);
++	held_tallies_free (self->carried);
++	g_free (self);
++}
++
++guint
++held_length (Held* self)
++{
++	return g_list_length (self->entries);
++}
++
++gboolean
++held_is_empty (Held* self)
++{
++	return self->entries == NULL && self->carried == NULL;
++}
++
++HeldEntry*
++held_find (Held* self,
++	   guint id)
++{
++	if (id == 0)
++		return NULL;
++
++	for (GList* l = self->entries; l; l = l->next)
++		if (((HeldEntry*) l->data)->id == id)
++			return l->data;
++
++	return NULL;
++}
++
++static HeldEntry*
++held_find_collapsible (Held*        self,
++		       const gchar* sender,
++		       const gchar* app_name,
++		       const gchar* summary)
++{
++	for (GList* l = self->entries; l; l = l->next)
++	{
++		HeldEntry* e = l->data;
++
++		if (g_strcmp0 (e->sender, sender) == 0
++		    && g_strcmp0 (e->app_name, app_name) == 0
++		    && g_strcmp0 (e->summary, summary) == 0)
++			return e;
++	}
++
++	return NULL;
++}
++
++static void
++held_set_content (HeldEntry*     e,
++		  const gchar*   body,
++		  const gchar*   icon,
++		  gpointer       pixbuf,
++		  GDestroyNotify pixbuf_free,
++		  gboolean       icon_only,
++		  guchar         urgency,
++		  gboolean       append)
++{
++	g_free (e->body);
++	e->body = held_strdup_capped (body, HELD_MAX_BODY);
++
++	g_free (e->icon);
++	e->icon = g_strdup (icon);
++
++	if (e->pixbuf && e->pixbuf_free)
++		e->pixbuf_free (e->pixbuf);
++	e->pixbuf = pixbuf;
++	e->pixbuf_free = pixbuf_free;
++
++	e->icon_only = icon_only;
++	e->urgency = urgency;
++	e->append = append;
++}
++
++static void
++held_join_body (HeldEntry*   e,
++		const gchar* body)
++{
++	gchar* joined;
++
++	if (body == NULL || *body == '\0')
++		return;
++
++	joined = g_strconcat (e->body ? e->body : "", "\n", body, NULL);
++	g_free (e->body);
++	e->body = held_strdup_capped (joined, HELD_MAX_BODY);
++	g_free (joined);
++}
++
++guint
++held_add (Held*          self,
++	  guint          replaces_id,
++	  guint          new_id,
++	  const gchar*   sender,
++	  const gchar*   app_name,
++	  const gchar*   summary,
++	  const gchar*   body,
++	  const gchar*   icon,
++	  gpointer       pixbuf,
++	  GDestroyNotify pixbuf_free,
++	  gboolean       icon_only,
++	  guchar         urgency,
++	  gboolean       append)
++{
++	gchar*     name;
++	gchar*     title;
++	HeldEntry* e;
++
++	name = held_strdup_capped (app_name && *app_name ? app_name : summary,
++				   HELD_MAX_FIELD);
++	title = held_strdup_capped (summary, HELD_MAX_FIELD);
++
++	/* an update of a held notification by its own sender */
++	e = held_find (self, replaces_id);
++	if (e && g_strcmp0 (e->sender, sender) == 0)
++	{
++		g_free (e->app_name);
++		e->app_name = name;
++		g_free (e->summary);
++		e->summary = title;
++		if (append && e->append)
++		{
++			held_join_body (e, body);
++			if (pixbuf && pixbuf_free)
++				pixbuf_free (pixbuf);
++		}
++		else
++			held_set_content (e, body, icon, pixbuf, pixbuf_free,
++					  icon_only, urgency, append);
++		e->arrived = held_now (self);
++		return e->id;
++	}
++
++	/* the same sender, application and summary again */
++	e = held_find_collapsible (self, sender, name, title);
++	if (e)
++	{
++		g_free (name);
++		g_free (title);
++		e->count++;
++		e->arrived = held_now (self);
++		self->entries = g_list_remove (self->entries, e);
++		self->entries = g_list_append (self->entries, e);
++
++		if (append && e->append)
++		{
++			held_join_body (e, body);
++			if (pixbuf && pixbuf_free)
++				pixbuf_free (pixbuf);
++			return e->id;
++		}
++
++		held_send_close (self, e, HELD_REASON_EXPIRED);
++		e->id = new_id;
++		held_set_content (e, body, icon, pixbuf, pixbuf_free,
++				  icon_only, urgency, append);
++		return e->id;
++	}
++
++	e = g_new0 (HeldEntry, 1);
++	e->id = new_id;
++	e->sender = g_strdup (sender);
++	e->app_name = name;
++	e->summary = title;
++	e->count = 1;
++	e->arrived = held_now (self);
++	held_set_content (e, body, icon, pixbuf, pixbuf_free, icon_only,
++			  urgency, append);
++	self->entries = g_list_append (self->entries, e);
++
++	while (g_list_length (self->entries) > MAX_HELD)
++	{
++		HeldEntry* oldest = self->entries->data;
++
++		held_send_close (self, oldest, HELD_REASON_EXPIRED);
++		self->entries = g_list_remove (self->entries, oldest);
++		held_entry_free (oldest);
++	}
++
++	return new_id;
++}
++
++gboolean
++held_close (Held* self,
++	    guint id,
++	    guint reason)
++{
++	HeldEntry* e = held_find (self, id);
++
++	if (e == NULL)
++		return FALSE;
++
++	held_send_close (self, e, reason);
++	self->entries = g_list_remove (self->entries, e);
++	held_entry_free (e);
++
++	return TRUE;
++}
++
++void
++held_forget (Held* self,
++	     guint id)
++{
++	HeldEntry* e = held_find (self, id);
++
++	if (e == NULL)
++		return;
++
++	self->entries = g_list_remove (self->entries, e);
++	held_entry_free (e);
++}
++
++void
++held_expire (Held* self)
++{
++	gint64 now = held_now (self);
++	GList* l = self->entries;
++
++	while (l)
++	{
++		GList*     next = l->next;
++		HeldEntry* e = l->data;
++
++		if (now - e->arrived > HELD_MAX_AGE_US)
++		{
++			held_send_close (self, e, HELD_REASON_EXPIRED);
++			self->entries = g_list_delete_link (self->entries, l);
++			held_entry_free (e);
++		}
++		l = next;
++	}
++
++	l = self->carried;
++	while (l)
++	{
++		GList*     next = l->next;
++		HeldTally* t = l->data;
++
++		if (now - t->last > HELD_MAX_AGE_US)
++		{
++			self->carried = g_list_delete_link (self->carried, l);
++			held_tally_free (t);
++		}
++		l = next;
++	}
++}
++
++static GList*
++held_tally_add (GList*       tallies,
++		const gchar* app_name,
++		guint        count,
++		gint64       last)
++{
++	for (GList* l = tallies; l; l = l->next)
++	{
++		HeldTally* t = l->data;
++
++		if (g_strcmp0 (t->app_name, app_name) == 0)
++		{
++			t->count += count;
++			t->last = MAX (t->last, last);
++			return tallies;
++		}
++	}
++
++	HeldTally* t = g_new0 (HeldTally, 1);
++	t->app_name = g_strdup (app_name);
++	t->count = count;
++	t->last = last;
++
++	return g_list_append (tallies, t);
++}
++
++void
++held_carry (Held*  self,
++	    GList* tallies)
++{
++	for (GList* l = tallies; l; l = l->next)
++	{
++		HeldTally* t = l->data;
++
++		self->carried = held_tally_add (self->carried, t->app_name,
++						t->count, t->last);
++	}
++}
++
++void
++held_discard_all (Held* self)
++{
++	for (GList* l = self->entries; l; l = l->next)
++		held_send_close (self, l->data, HELD_REASON_EXPIRED);
++
++	g_list_free_full (self->entries, (GDestroyNotify) held_entry_free);
++	self->entries = NULL;
++	held_tallies_free (self->carried);
++	self->carried = NULL;
++}
++
++HeldEntry*
++held_take_single (Held* self)
++{
++	HeldEntry* e;
++
++	if (self->carried != NULL || g_list_length (self->entries) != 1)
++		return NULL;
++
++	e = self->entries->data;
++	g_list_free (self->entries);
++	self->entries = NULL;
++
++	return e;
++}
++
++static gint
++held_tally_compare (gconstpointer a,
++		    gconstpointer b)
++{
++	const HeldTally* ta = a;
++	const HeldTally* tb = b;
++
++	if (ta->count != tb->count)
++		return ta->count > tb->count ? -1 : 1;
++	if (ta->last != tb->last)
++		return ta->last > tb->last ? -1 : 1;
++	return 0;
++}
++
++GList*
++held_take_tallies (Held* self)
++{
++	GList* tallies = self->carried;
++
++	self->carried = NULL;
++	for (GList* l = self->entries; l; l = l->next)
++	{
++		HeldEntry* e = l->data;
++
++		tallies = held_tally_add (tallies, e->app_name, e->count,
++					  e->arrived);
++		held_send_close (self, e, HELD_REASON_EXPIRED);
++	}
++	g_list_free_full (self->entries, (GDestroyNotify) held_entry_free);
++	self->entries = NULL;
++
++	return g_list_sort (tallies, held_tally_compare);
++}
++
++gchar*
++held_summary_title (guint total)
++{
++	return g_strdup_printf (ngettext ("%d notification while the screen was locked",
++					  "%d notifications while the screen was locked",
++					  total),
++				total);
++}
++
++gchar*
++held_summary_body (GList* tallies)
++{
++	GString* body = g_string_new (NULL);
++	guint    shown = 0;
++	guint    rest = 0;
++
++	for (GList* l = tallies; l; l = l->next)
++	{
++		HeldTally* t = l->data;
++
++		if (shown == 3)
++		{
++			rest += t->count;
++			continue;
++		}
++
++		gchar* name = g_markup_escape_text (t->app_name ? t->app_name : "", -1);
++		if (shown > 0)
++			g_string_append (body, ", ");
++		if (t->count > 1)
++			g_string_append_printf (body, "%s (%u)", name, t->count);
++		else
++			g_string_append (body, name);
++		g_free (name);
++		shown++;
++	}
++
++	if (rest > 0)
++		g_string_append_printf (body, " +%u", rest);
++
++	return g_string_free (body, FALSE);
++}
+diff --git a/src/held.h b/src/held.h
+new file mode 100644
+index 0000000..372e346
+--- /dev/null
++++ b/src/held.h
+@@ -0,0 +1,141 @@
++/*******************************************************************************
++**3456789 123456789 123456789 123456789 123456789 123456789 123456789 123456789
++**      10        20        30        40        50        60        70        80
++**
++** notify-osd
++**
++** held.h - notifications held while the screen is locked
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++**
++*******************************************************************************/
++
++#ifndef __HELD_H
++#define __HELD_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++#define MAX_HELD 50
++#define HELD_MAX_AGE_US (G_GINT64_CONSTANT (4) * 3600 * G_USEC_PER_SEC)
++#define HELD_MAX_BODY 1024
++#define HELD_MAX_FIELD 256
++
++/* NotificationClosed reasons of the Desktop Notifications Specification */
++#define HELD_REASON_EXPIRED 1
++#define HELD_REASON_CLOSED  3
++
++typedef gint64 (*HeldClockFunc) (gpointer user_data);
++typedef void   (*HeldCloseFunc) (const gchar* sender,
++				 guint        id,
++				 guint        reason,
++				 gpointer     user_data);
++
++typedef struct _HeldEntry
++{
++	guint          id;
++	gchar*         sender;
++	gchar*         app_name;
++	gchar*         summary;
++	gchar*         body;
++	gchar*         icon;
++	gpointer       pixbuf;
++	GDestroyNotify pixbuf_free;
++	gboolean       icon_only;
++	guchar         urgency;
++	gboolean       append;
++	guint          count;
++	gint64         arrived;
++} HeldEntry;
++
++typedef struct _HeldTally
++{
++	gchar* app_name;
++	guint  count;
++	gint64 last;
++} HeldTally;
++
++typedef struct _Held Held;
++
++Held*
++held_new (HeldClockFunc clock,
++	  HeldCloseFunc close,
++	  gpointer      user_data);
++
++void
++held_free (Held* self);
++
++guint
++held_length (Held* self);
++
++gboolean
++held_is_empty (Held* self);
++
++HeldEntry*
++held_find (Held* self,
++	   guint id);
++
++guint
++held_add (Held*          self,
++	  guint          replaces_id,
++	  guint          new_id,
++	  const gchar*   sender,
++	  const gchar*   app_name,
++	  const gchar*   summary,
++	  const gchar*   body,
++	  const gchar*   icon,
++	  gpointer       pixbuf,
++	  GDestroyNotify pixbuf_free,
++	  gboolean       icon_only,
++	  guchar         urgency,
++	  gboolean       append);
++
++gboolean
++held_close (Held* self,
++	    guint id,
++	    guint reason);
++
++void
++held_forget (Held* self,
++	     guint id);
++
++void
++held_expire (Held* self);
++
++void
++held_carry (Held*  self,
++	    GList* tallies);
++
++void
++held_discard_all (Held* self);
++
++HeldEntry*
++held_take_single (Held* self);
++
++GList*
++held_take_tallies (Held* self);
++
++void
++held_entry_free (HeldEntry* entry);
++
++void
++held_tallies_free (GList* tallies);
++
++GList*
++held_tallies_copy (GList* tallies);
++
++guint
++held_tallies_total (GList* tallies);
++
++gchar*
++held_summary_title (guint total);
++
++gchar*
++held_summary_body (GList* tallies);
++
++G_END_DECLS
++
++#endif /* __HELD_H */
+diff --git a/src/main.c b/src/main.c
+index 11de1e7..463da88 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -26,8 +26,13 @@
+ **
+ *******************************************************************************/
+ 
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
+ #include <string.h>
+ #include <stdlib.h>
++#include <glib/gi18n-lib.h>
+ #include <glib.h>
+ #include <gtk/gtk.h>
+ 
+@@ -53,6 +58,10 @@ main (int    argc,
+ 
+ 	gtk_init (&argc, &argv);
+ 
++	bindtextdomain (GETTEXT_PACKAGE, LOCALEDIR);
++	bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
++	textdomain (GETTEXT_PACKAGE);
++
+ 	/* Init some theme/icon stuff */
+ 	gtk_icon_theme_append_search_path(gtk_icon_theme_get_default(),
+ 	                                  ICONS_DIR);
+diff --git a/src/stack.c b/src/stack.c
+index 2d239c5..d359114 100644
+--- a/src/stack.c
++++ b/src/stack.c
+@@ -31,6 +31,7 @@
+ *******************************************************************************/
+ 
+ #include <assert.h>
++#include <time.h>
+ #include "dbus.h"
+ #include <dbus/dbus-glib-lowlevel.h>
+ #include <glib-object.h>
+@@ -47,6 +48,12 @@ G_DEFINE_TYPE (Stack, stack, G_TYPE_OBJECT);
+ 
+ /* fwd declaration */
+ void close_handler (GObject* n, Stack*  stack);
++gboolean _arm_forced_quit (gpointer data);
++static void stack_hold_bubble (Stack* self, Bubble* bubble);
++static void stack_fold_summary (Stack* self, Bubble* bubble);
++
++#define HELD_SUMMARY_KEY "notify-osd-held-summary"
++#define HELD_POLL_SECONDS 60
+ 
+ /*-- internal API ------------------------------------------------------------*/
+ 
+@@ -77,6 +84,9 @@ stack_finalize (GObject* gobject)
+ 		g_object_unref (STACK(gobject)->defaults);
+ 	if (STACK(gobject)->observer != NULL)
+ 		g_object_unref (STACK(gobject)->observer);
++	if (STACK(gobject)->held_poll_id)
++		g_source_remove (STACK(gobject)->held_poll_id);
++	held_free (STACK(gobject)->held);
+ 
+ 	/* chain up to the parent class */
+ 	G_OBJECT_CLASS (stack_parent_class)->finalize (gobject);
+@@ -287,6 +297,225 @@ value_changed_handler (Defaults* defaults,
+ 
+ #include "display.c"
+ 
++/*-- notifications held while the screen is locked ---------------------------*/
++
++static gint64
++held_clock_boottime (gpointer data)
++{
++	struct timespec ts;
++
++	clock_gettime (CLOCK_BOOTTIME, &ts);
++
++	return (gint64) ts.tv_sec * G_USEC_PER_SEC + ts.tv_nsec / 1000;
++}
++
++static void
++held_close_cb (const gchar* sender,
++	       guint        id,
++	       guint        reason,
++	       gpointer     data)
++{
++	dbus_send_close_signal ((gchar*) sender, id, reason);
++}
++
++/* ids are unique across shown and held notifications */
++static guint
++stack_alloc_id (Stack* self)
++{
++	guint id;
++
++	do
++	{
++		id = self->next_id++;
++	} while (id == 0
++		 || find_bubble_by_id (self, id)
++		 || held_find (self->held, id));
++
++	if (id >= FORCED_SHUTDOWN_THRESHOLD && !self->forced_quit_armed)
++	{
++		self->forced_quit_armed = TRUE;
++		g_timeout_add (defaults_get_on_screen_timeout (self->defaults),
++			       _arm_forced_quit,
++			       (gpointer) self);
++	}
++
++	return id;
++}
++
++static gboolean stack_held_poll (gpointer data);
++
++static void
++stack_start_held_poll (Stack* self)
++{
++	if (self->held_poll_id == 0 && !held_is_empty (self->held))
++		self->held_poll_id = g_timeout_add_seconds (HELD_POLL_SECONDS,
++							    stack_held_poll,
++							    self);
++}
++
++static void
++stack_hold_bubble (Stack*  self,
++		   Bubble* bubble)
++{
++	GdkPixbuf* pixbuf = bubble_get_icon_pixbuf (bubble);
++	guint      id = bubble_get_id (bubble);
++
++	held_add (self->held, 0, id,
++		  bubble_get_sender (bubble),
++		  bubble_get_app_name (bubble),
++		  bubble_get_title (bubble),
++		  bubble_get_message_body (bubble),
++		  NULL,
++		  pixbuf ? g_object_ref (pixbuf) : NULL,
++		  pixbuf ? g_object_unref : NULL,
++		  bubble_is_icon_only (bubble),
++		  bubble_get_urgency (bubble),
++		  bubble_is_append_allowed (bubble));
++
++	self->list = g_list_delete_link (self->list,
++					 find_entry_by_id (self, id));
++	g_object_unref (bubble);
++	stack_start_held_poll (self);
++}
++
++/* a summary that was not shown before the next lock: count it again */
++static void
++stack_fold_summary (Stack*  self,
++		    Bubble* bubble)
++{
++	held_carry (self->held,
++		    g_object_get_data (G_OBJECT (bubble), HELD_SUMMARY_KEY));
++	self->list = g_list_delete_link (self->list,
++					 find_entry_by_id (self,
++							   bubble_get_id (bubble)));
++	g_object_unref (bubble);
++	stack_start_held_poll (self);
++}
++
++static void
++stack_hold_queued (Stack* self)
++{
++	GList* l = self->list;
++
++	while (l)
++	{
++		GList*  next = l->next;
++		Bubble* bubble = l->data;
++
++		if (!bubble_is_visible (bubble)
++		    && !bubble_is_urgent (bubble)
++		    && !bubble_is_synchronous (bubble))
++		{
++			if (g_object_get_data (G_OBJECT (bubble), HELD_SUMMARY_KEY))
++				stack_fold_summary (self, bubble);
++			else
++				stack_hold_bubble (self, bubble);
++		}
++		l = next;
++	}
++}
++
++static void
++stack_release_held (Stack* self)
++{
++	HeldEntry* entry;
++	Bubble*    bubble;
++
++	if (self->held_poll_id)
++	{
++		g_source_remove (self->held_poll_id);
++		self->held_poll_id = 0;
++	}
++
++	held_expire (self->held);
++	if (held_is_empty (self->held))
++		return;
++
++	/* nothing is shown while another do-not-disturb reason holds */
++	if (dnd_dont_disturb_user_unlocked ())
++	{
++		held_discard_all (self->held);
++		return;
++	}
++
++	bubble = bubble_new (self->defaults);
++	g_object_weak_ref (G_OBJECT (bubble), _weak_notify_cb, (gpointer) self);
++
++	entry = held_take_single (self->held);
++	if (entry)
++	{
++		bubble_set_sender (bubble, entry->sender);
++		bubble_set_id (bubble, entry->id);
++		bubble_set_app_name (bubble, entry->app_name);
++		bubble_set_title (bubble, entry->summary);
++		bubble_set_message_body (bubble, entry->body);
++		if (entry->pixbuf)
++			bubble_set_icon_from_pixbuf (bubble,
++						     g_object_ref (entry->pixbuf));
++		else if (entry->icon && *entry->icon)
++			bubble_set_icon (bubble, entry->icon);
++		bubble_set_icon_only (bubble, entry->icon_only);
++		bubble_set_urgency (bubble, entry->urgency);
++		bubble_set_append (bubble, entry->append);
++		held_entry_free (entry);
++	}
++	else
++	{
++		GList* tallies = held_take_tallies (self->held);
++		gchar* title = held_summary_title (held_tallies_total (tallies));
++		gchar* body = held_summary_body (tallies);
++
++		bubble_set_id (bubble, 0);
++		bubble_set_title (bubble, title);
++		bubble_set_message_body (bubble, body);
++		bubble_set_icon (bubble, "dialog-information");
++		bubble_set_urgency (bubble, 1);
++		g_object_set_data_full (G_OBJECT (bubble), HELD_SUMMARY_KEY,
++					tallies,
++					(GDestroyNotify) held_tallies_free);
++		g_free (title);
++		g_free (body);
++	}
++
++	bubble_determine_layout (bubble);
++	bubble_recalc_size (bubble);
++	stack_push_bubble (self, bubble);
++	stack_layout (self);
++}
++
++static gboolean
++stack_held_poll (gpointer data)
++{
++	Stack* self = STACK (data);
++
++	if (held_is_empty (self->held))
++	{
++		self->held_poll_id = 0;
++		return FALSE;
++	}
++
++	if (!dnd_is_screen_locked ())
++	{
++		self->held_poll_id = 0;
++		stack_release_held (self);
++		return FALSE;
++	}
++
++	return TRUE;
++}
++
++static void
++on_screen_lock_changed (gboolean active,
++			gpointer data)
++{
++	Stack* self = STACK (data);
++
++	if (active)
++		stack_hold_queued (self);
++	else
++		stack_release_held (self);
++}
++
+ /*-- public API --------------------------------------------------------------*/
+ 
+ Stack*
+@@ -308,6 +537,10 @@ stack_new (Defaults* defaults,
+ 	this->next_id            = 1;
+ 	this->slots[SLOT_TOP]    = NULL;
+ 	this->slots[SLOT_BOTTOM] = NULL;
++	this->held               = held_new (held_clock_boottime,
++					     held_close_cb, this);
++
++	dnd_watch_screen_lock (on_screen_lock_changed, this);
+ 
+ 	/* hook up handler to act on changes of defaults/settings */
+ 	g_signal_connect (G_OBJECT (defaults),
+@@ -407,12 +640,7 @@ stack_push_bubble (Stack*  self,
+ 
+ 	/* add bubble/id to stack */
+ 	if (notification_id == 0)
+-	{
+-		do
+-		{
+-			notification_id = self->next_id++;
+-		} while (find_bubble_by_id (self, notification_id));
+-	}
++		notification_id = stack_alloc_id (self);
+ 
+ 	// FIXME: migrate stack to use abstract notification object and don't
+ 	// keep heavy bubble objects around, at anyone time at max. only two
+@@ -559,7 +787,7 @@ _arm_forced_quit (gpointer data)
+ 	stack = STACK (data);
+ 
+ 	// only forcefully quit if the queue is empty
+-	if (g_list_length (stack->list) == 0)
++	if (g_list_length (stack->list) == 0 && held_is_empty (stack->held))
+ 	{
+ 		gtk_main_quit ();
+ 
+@@ -570,6 +798,120 @@ _arm_forced_quit (gpointer data)
+ 	return TRUE;
+ }
+ 
++static gboolean
++hint_is_string (GHashTable*  hints,
++		const gchar* name,
++		const gchar* compat)
++{
++	GValue* data = hints ? g_hash_table_lookup (hints, name) : NULL;
++	GValue* old = (hints && compat) ? g_hash_table_lookup (hints, compat) : NULL;
++
++	return (data && G_VALUE_HOLDS_STRING (data))
++		|| (old && G_VALUE_HOLDS_STRING (old));
++}
++
++static const gchar*
++hint_string (GHashTable*  hints,
++	     const gchar* name)
++{
++	GValue* data = hints ? g_hash_table_lookup (hints, name) : NULL;
++
++	return (data && G_VALUE_HOLDS_STRING (data)) ? g_value_get_string (data) : NULL;
++}
++
++/* Holds a non-critical notification that arrives while the screen is blanked
++ * or locked, instead of showing it on the lock screen or discarding it.
++ * Returns TRUE when the notification was held and the D-Bus call answered.
++ * A replaces-id of a held notification from another sender becomes 0; one of
++ * the same sender that is no longer held-eligible takes the notification
++ * live under that id. */
++static gboolean
++stack_notify_held (Stack*                 self,
++		   const gchar*           app_name,
++		   guint*                 id,
++		   const gchar*           icon,
++		   const gchar*           summary,
++		   const gchar*           body,
++		   GHashTable*            hints,
++		   const gchar*           sender,
++		   DBusGMethodInvocation* context)
++{
++	HeldEntry* held;
++	Bubble*    live;
++	GValue*    data;
++	guchar     urgency = 1;
++	gboolean   synchronous;
++	gboolean   locked;
++	GdkPixbuf* pixbuf = NULL;
++	gchar*     icon_name = NULL;
++	guint      held_id;
++
++	data = hints ? g_hash_table_lookup (hints, "urgency") : NULL;
++	if (data && G_VALUE_HOLDS_UCHAR (data))
++		urgency = g_value_get_uchar (data);
++	synchronous = hint_is_string (hints, "x-canonical-private-synchronous",
++				      "synchronous");
++
++	held = held_find (self->held, *id);
++	if (held && g_strcmp0 (held->sender, sender) != 0)
++	{
++		*id = 0;
++		held = NULL;
++	}
++
++	if (!dnd_is_screen_locked ())
++		stack_release_held (self);
++
++	locked = urgency < 2 && !synchronous && dnd_is_screen_locked ();
++	if (!locked)
++	{
++		if (held && held_find (self->held, *id))
++			held_forget (self->held, *id);
++		return FALSE;
++	}
++
++	/* a live update by the same sender stays live, as before */
++	live = find_bubble_by_id (self, *id);
++	if (live && g_strcmp0 (bubble_get_sender (live), sender) == 0)
++		return FALSE;
++
++	if ((data = hints ? g_hash_table_lookup (hints, "image_data") : NULL))
++		pixbuf = process_dbus_icon_data (data);
++	else if (hint_string (hints, "image_path"))
++		icon_name = g_strdup (hint_string (hints, "image_path"));
++	else if (hint_string (hints, "image-path"))
++		icon_name = g_strdup (hint_string (hints, "image-path"));
++	else if (icon && *icon != '\0')
++		icon_name = g_strdup (icon);
++	else if ((data = hints ? g_hash_table_lookup (hints, "icon_data") : NULL))
++		pixbuf = process_dbus_icon_data (data);
++
++	if (pixbuf && (gdk_pixbuf_get_width (pixbuf) > 64
++		       || gdk_pixbuf_get_height (pixbuf) > 64))
++	{
++		GdkPixbuf* scaled = gdk_pixbuf_scale_simple (pixbuf, 48, 48,
++							     GDK_INTERP_BILINEAR);
++		g_object_unref (pixbuf);
++		pixbuf = scaled;
++	}
++
++	held_id = held_add (self->held,
++			    held ? *id : 0,
++			    held ? 0 : stack_alloc_id (self),
++			    sender, app_name, summary, body, icon_name,
++			    pixbuf, pixbuf ? g_object_unref : NULL,
++			    hint_is_string (hints, "x-canonical-private-icon-only",
++					    "icon-only"),
++			    urgency,
++			    hint_is_string (hints, "x-canonical-append", "append"));
++	g_free (icon_name);
++
++	dbus_g_method_return (context, held_id);
++	stack_start_held_poll (self);
++
++	return TRUE;
++}
++
+ gboolean
+ stack_notify_handler (Stack*                 self,
+ 		      const gchar*           app_name,
+@@ -629,9 +971,17 @@ stack_notify_handler (Stack*                 self,
+ 		return TRUE;
+ 	}
+ 
++	sender = dbus_g_method_get_sender (context);
++
++	if (stack_notify_held (self, app_name, &id, icon, summary, body,
++			       hints, sender, context))
++	{
++		g_free (sender);
++		return TRUE;
++	}
++
+ 	// check if a bubble exists with same id
+ 	bubble = find_bubble_by_id (self, id);
+-	sender = dbus_g_method_get_sender (context);
+ 
+ 	if (bubble)
+ 	{
+@@ -652,6 +1002,7 @@ stack_notify_handler (Stack*                 self,
+ 				   (gpointer) self);
+ 
+ 		bubble_set_sender (bubble, sender);
++		bubble_set_app_name (bubble, app_name);
+ 		bubble_set_id (bubble, id);
+ 	}
+ 
+@@ -818,17 +1169,8 @@ stack_notify_handler (Stack*                 self,
+ 
+ 	dbus_g_method_return (context, real_id);
+ 
+-	// FIXME: this is a temporary work-around, I do not like at all, until
+-	// the heavy memory leakage of notify-osd is fully fixed...
+-	// after a threshold-value is reached, "arm" a forceful shutdown of
+-	// notify-osd (still allowing notifications in the queue, and coming in,
+-	// to be displayed), in order to get the leaked memory freed again, any
+-	// new notifications, coming in after the shutdown, will instruct the
+-	// session to restart notify-osd
+-	if (bubble_get_id (bubble) == FORCED_SHUTDOWN_THRESHOLD)
+-		g_timeout_add (defaults_get_on_screen_timeout (self->defaults),
+-			       _arm_forced_quit,
+-			       (gpointer) self);
++	// the forced shutdown of the memory-leak work-around is armed by
++	// stack_alloc_id() once ids reach FORCED_SHUTDOWN_THRESHOLD
+ 
+ 	return TRUE;
+ }
+@@ -842,6 +1184,9 @@ stack_close_notification_handler (Stack*   self,
+ 		g_warning ("%s(): notification id == 0, likely wrong\n",
+ 			   G_STRFUNC);
+ 
++	if (held_close (self->held, id, HELD_REASON_CLOSED))
++		return TRUE;
++
+ 	Bubble* bubble = find_bubble_by_id (self, id);
+ 
+ 	// exit but pretend it's ok, for applications
+diff --git a/src/stack.h b/src/stack.h
+index bd7acaf..c923ba2 100644
+--- a/src/stack.h
++++ b/src/stack.h
+@@ -36,6 +36,7 @@
+ #include "defaults.h"
+ #include "bubble.h"
+ #include "observer.h"
++#include "held.h"
+ 
+ G_BEGIN_DECLS
+ 
+@@ -71,6 +72,9 @@ struct _Stack
+ 	GList*    list;
+ 	guint     next_id;
+ 	Bubble*   slots[2]; // NULL: vacant, non-NULL: occupied
++	Held*     held;
++	guint     held_poll_id;
++	gboolean  forced_quit_armed;
+ };
+ 
+ /* class structure */
+diff --git a/tests/Makefile.am b/tests/Makefile.am
+index ec8919e..6764b6e 100644
+--- a/tests/Makefile.am
++++ b/tests/Makefile.am
+@@ -10,8 +10,13 @@ noinst_PROGRAMS = test-modules			\
+ 		  test-grow-bubble		\
+ 		  test-scroll-text
+ 
+-check_PROGRAMS = test-modules
+-TESTS = test-modules
++check_PROGRAMS = test-modules test-held
++TESTS = test-modules test-held
++
++# GLib only, no display or D-Bus: the package build runs it with TESTS=test-held
++test_held_SOURCES = $(top_srcdir)/src/held.c test-held.c
++test_held_CFLAGS = -Wall $(GLIB_CFLAGS) -I$(top_srcdir)/src
++test_held_LDADD = $(GLIB_LIBS)
+ 
+ GCOV_CFLAGS = -fprofile-arcs -ftest-coverage
+ 
+@@ -22,6 +27,7 @@ test_modules_SOURCES =						\
+ 	$(top_srcdir)/src/notification.c			\
+ 	$(top_srcdir)/src/observer.c				\
+ 	$(top_srcdir)/src/stack.c				\
++	$(top_srcdir)/src/held.c				\
+ 	$(top_srcdir)/src/dbus.c				\
+ 	$(top_srcdir)/src/dnd.c					\
+ 	$(top_srcdir)/src/apport.c				\
+diff --git a/tests/test-held.c b/tests/test-held.c
+new file mode 100644
+index 0000000..42d70c2
+--- /dev/null
++++ b/tests/test-held.c
+@@ -0,0 +1,315 @@
++/*******************************************************************************
++** test-held.c - unit tests for the list of notifications held while the
++** screen is locked (src/held.c). GLib only: no display, no D-Bus.
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++*******************************************************************************/
++
++#include <locale.h>
++#include <string.h>
++#include <glib.h>
++
++#include "held.h"
++
++typedef struct
++{
++	gint64     now;
++	GPtrArray* closed;	/* "sender:id:reason" */
++} Fixture;
++
++static gint64
++fake_clock (gpointer data)
++{
++	return ((Fixture*) data)->now;
++}
++
++static void
++fake_close (const gchar* sender, guint id, guint reason, gpointer data)
++{
++	g_ptr_array_add (((Fixture*) data)->closed,
++			 g_strdup_printf ("%s:%u:%u", sender, id, reason));
++}
++
++static void
++fixture_setup (Fixture* f, gconstpointer unused)
++{
++	f->now = 1000;
++	f->closed = g_ptr_array_new_with_free_func (g_free);
++}
++
++static void
++fixture_teardown (Fixture* f, gconstpointer unused)
++{
++	g_ptr_array_unref (f->closed);
++}
++
++static guint
++add (Held* h, guint replaces, guint id, const gchar* sender, const gchar* app,
++     const gchar* summary, const gchar* body, gboolean append)
++{
++	return held_add (h, replaces, id, sender, app, summary, body, "icon",
++			 NULL, NULL, FALSE, 1, append);
++}
++
++static gboolean
++closed_has (Fixture* f, const gchar* what)
++{
++	for (guint i = 0; i < f->closed->len; i++)
++		if (g_strcmp0 (g_ptr_array_index (f->closed, i), what) == 0)
++			return TRUE;
++	return FALSE;
++}
++
++static void
++test_single_shown_as_itself (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	g_assert_cmpuint (add (h, 0, 7, ":1.5", "Mail", "Hi", "body", FALSE), ==, 7);
++	HeldEntry* e = held_take_single (h);
++	g_assert_nonnull (e);
++	g_assert_cmpuint (e->id, ==, 7);
++	g_assert_cmpstr (e->sender, ==, ":1.5");
++	g_assert_cmpstr (e->body, ==, "body");
++	g_assert_true (held_is_empty (h));
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_entry_free (e);
++	held_free (h);
++}
++
++static void
++test_two_or_more_give_one_summary (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Mail", "a", "", FALSE);
++	add (h, 0, 2, ":1.6", "Chat", "b", "", FALSE);
++	add (h, 0, 3, ":1.6", "Chat", "c", "", FALSE);
++	g_assert_null (held_take_single (h));
++
++	GList* t = held_take_tallies (h);
++	g_assert_cmpuint (held_tallies_total (t), ==, 3);
++	gchar* body = held_summary_body (t);
++	g_assert_cmpstr (body, ==, "Chat (2), Mail");
++	/* every held id is closed, reason 1 */
++	g_assert_cmpuint (f->closed->len, ==, 3);
++	g_assert_true (closed_has (f, ":1.5:1:1"));
++	g_assert_true (closed_has (f, ":1.6:2:1"));
++	g_assert_true (closed_has (f, ":1.6:3:1"));
++	g_assert_true (held_is_empty (h));
++	g_free (body);
++	held_tallies_free (t);
++	held_free (h);
++}
++
++static void
++test_replace_same_sender_in_place (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 4, ":1.5", "Player", "Song 1", "x", FALSE);
++	g_assert_cmpuint (add (h, 4, 9, ":1.5", "Player", "Song 2", "y", FALSE), ==, 4);
++	g_assert_cmpuint (held_length (h), ==, 1);
++	HeldEntry* e = held_find (h, 4);
++	g_assert_cmpstr (e->summary, ==, "Song 2");
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_free (h);
++}
++
++static void
++test_replace_other_sender_is_new (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 4, ":1.5", "Player", "Song 1", "x", FALSE);
++	g_assert_cmpuint (add (h, 4, 9, ":1.99", "Other", "Spoof", "y", FALSE), ==, 9);
++	g_assert_cmpuint (held_length (h), ==, 2);
++	g_assert_cmpstr (held_find (h, 4)->summary, ==, "Song 1");
++	held_free (h);
++}
++
++static void
++test_collapse_closes_older_id (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Mail", "New mail", "one", FALSE);
++	f->now += 10;
++	g_assert_cmpuint (add (h, 0, 2, ":1.5", "Mail", "New mail", "two", FALSE), ==, 2);
++	g_assert_cmpuint (held_length (h), ==, 1);
++	g_assert_true (closed_has (f, ":1.5:1:1"));
++	HeldEntry* e = held_find (h, 2);
++	g_assert_cmpuint (e->count, ==, 2);
++	g_assert_cmpstr (e->body, ==, "two");
++	held_free (h);
++}
++
++static void
++test_append_joins_and_keeps_id (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Chat", "Anna", "hello", TRUE);
++	g_assert_cmpuint (add (h, 0, 2, ":1.5", "Chat", "Anna", "again", TRUE), ==, 1);
++	HeldEntry* e = held_find (h, 1);
++	g_assert_cmpstr (e->body, ==, "hello\nagain");
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_free (h);
++}
++
++static void
++test_body_capped_on_utf8 (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++	GString* s = g_string_new (NULL);
++
++	for (int i = 0; i < 700; i++)
++		g_string_append (s, "\xd0\xb6");	/* 2-byte character */
++	add (h, 0, 1, ":1.5", "A", "S", s->str, FALSE);
++	HeldEntry* e = held_find (h, 1);
++	g_assert_cmpuint (strlen (e->body), <=, HELD_MAX_BODY);
++	g_assert_true (g_utf8_validate (e->body, -1, NULL));
++	g_string_free (s, TRUE);
++	held_free (h);
++}
++
++static void
++test_cap_closes_oldest (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	for (guint i = 1; i <= MAX_HELD + 3; i++)
++	{
++		gchar* summary = g_strdup_printf ("s%u", i);
++		add (h, 0, i, ":1.5", "App", summary, "", FALSE);
++		g_free (summary);
++	}
++	g_assert_cmpuint (held_length (h), ==, MAX_HELD);
++	g_assert_true (closed_has (f, ":1.5:1:1"));
++	g_assert_true (closed_has (f, ":1.5:3:1"));
++	g_assert_false (closed_has (f, ":1.5:4:1"));
++	held_free (h);
++}
++
++static void
++test_age_limit (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.5", "Old", "a", "", FALSE);
++	f->now += HELD_MAX_AGE_US + 1;
++	add (h, 0, 2, ":1.5", "New", "b", "", FALSE);
++	held_expire (h);
++	g_assert_cmpuint (held_length (h), ==, 1);
++	g_assert_true (closed_has (f, ":1.5:1:1"));
++	g_assert_nonnull (held_find (h, 2));
++	held_free (h);
++}
++
++static void
++test_client_close_reason_3 (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 5, ":1.5", "A", "S", "", FALSE);
++	g_assert_true (held_close (h, 5, HELD_REASON_CLOSED));
++	g_assert_true (closed_has (f, ":1.5:5:3"));
++	g_assert_false (held_close (h, 5, HELD_REASON_CLOSED));
++	held_free (h);
++}
++
++static void
++test_carried_tallies_force_summary (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++	Held* other = held_new (fake_clock, fake_close, f);
++
++	add (other, 0, 1, ":1.5", "Mail", "a", "", FALSE);
++	add (other, 0, 2, ":1.6", "Chat", "b", "", FALSE);
++	GList* folded = held_take_tallies (other);
++
++	/* a summary folded back after a re-lock, then one new notification */
++	held_carry (h, folded);
++	add (h, 0, 3, ":1.7", "Calendar", "c", "", FALSE);
++	g_assert_null (held_take_single (h));
++	GList* t = held_take_tallies (h);
++	g_assert_cmpuint (held_tallies_total (t), ==, 3);
++
++	/* carried tallies alone also give a summary, and age out */
++	held_carry (h, folded);
++	g_assert_false (held_is_empty (h));
++	f->now += HELD_MAX_AGE_US + 1;
++	held_expire (h);
++	g_assert_true (held_is_empty (h));
++
++	/* a discard clears them */
++	held_carry (h, folded);
++	held_discard_all (h);
++	g_assert_true (held_is_empty (h));
++
++	held_tallies_free (t);
++	held_tallies_free (folded);
++	held_free (other);
++	held_free (h);
++}
++
++static void
++test_summary_text (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 1, ":1.1", "A&B", "1", "", FALSE);
++	add (h, 0, 2, ":1.2", "C", "2", "", FALSE);
++	add (h, 0, 3, ":1.2", "C", "3", "", FALSE);
++	add (h, 0, 4, ":1.3", "D", "4", "", FALSE);
++	add (h, 0, 5, ":1.4", "E", "5", "", FALSE);
++	add (h, 0, 6, ":1.4", "E", "6", "", FALSE);
++	add (h, 0, 7, ":1.4", "E", "7", "", FALSE);
++	GList* t = held_take_tallies (h);
++	gchar* body = held_summary_body (t);
++	gchar* title = held_summary_title (held_tallies_total (t));
++	g_assert_cmpstr (body, ==, "E (3), C (2), A&amp;B +1");
++	g_assert_cmpstr (title, ==, "7 notifications while the screen was locked");
++	g_free (body);
++	g_free (title);
++	held_tallies_free (t);
++	held_free (h);
++}
++
++static void
++test_forget_sends_nothing (Fixture* f, gconstpointer unused)
++{
++	Held* h = held_new (fake_clock, fake_close, f);
++
++	add (h, 0, 5, ":1.5", "A", "S", "", FALSE);
++	held_forget (h, 5);
++	g_assert_true (held_is_empty (h));
++	g_assert_cmpuint (f->closed->len, ==, 0);
++	held_free (h);
++}
++
++int
++main (int argc, char** argv)
++{
++	setlocale (LC_ALL, "C");
++	g_test_init (&argc, &argv, NULL);
++
++#define T(name, fn) g_test_add ("/held/" name, Fixture, NULL, fixture_setup, fn, fixture_teardown)
++	T ("single-shown-as-itself", test_single_shown_as_itself);
++	T ("two-or-more-give-one-summary", test_two_or_more_give_one_summary);
++	T ("replace-same-sender-in-place", test_replace_same_sender_in_place);
++	T ("replace-other-sender-is-new", test_replace_other_sender_is_new);
++	T ("collapse-closes-older-id", test_collapse_closes_older_id);
++	T ("append-joins-and-keeps-id", test_append_joins_and_keeps_id);
++	T ("body-capped-on-utf8", test_body_capped_on_utf8);
++	T ("cap-closes-oldest", test_cap_closes_oldest);
++	T ("age-limit", test_age_limit);
++	T ("client-close-reason-3", test_client_close_reason_3);
++	T ("carried-tallies-force-summary", test_carried_tallies_force_summary);
++	T ("summary-text", test_summary_text);
++	T ("forget-sends-nothing", test_forget_sends_nothing);
++
++	return g_test_run ();
++}
