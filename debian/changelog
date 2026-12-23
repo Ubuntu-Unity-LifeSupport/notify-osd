@@ -1,3 +1,19 @@
+notify-osd (0.9.35+20.04.20191129-3+unity2) resolute; urgency=high
+
+  * Start notify-osd in the Unity session again: new autostart entry
+    notify-osd-unity.desktop, for Unity only. This repairs a regression:
+    since cinnamon-session 6.4.2-1+unity13 and unity-session 49.4+unity13
+    nothing started notify-osd there, and Unity showed no notifications
+    and no volume or brightness bubbles. They are back from the next
+    login. Those versions follow X-GNOME-Autostart-enabled=false in
+    Debian's entry notify-osd.desktop, which was ignored before; that
+    entry is unchanged (UNITY-20261223-017).
+  * To keep notify-osd off in Unity, copy notify-osd-unity.desktop to
+    ~/.config/autostart and add Hidden=true. A copy of notify-osd.desktop
+    does not turn the new entry off.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 23 Dec 2026 17:43:00 +0000
+
 notify-osd (0.9.35+20.04.20191129-3+unity1) resolute; urgency=medium
 
   * Hold notifications that arrive while the screen is locked, instead of

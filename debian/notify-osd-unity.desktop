@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Notify OSD
+Comment=Display notifications
+Exec=/usr/libexec/notify-osd
+TryExec=/usr/libexec/notify-osd
+OnlyShowIn=Unity;
+NoDisplay=true
