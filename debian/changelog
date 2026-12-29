@@ -4,6 +4,8 @@ notify-osd (0.9.35+20.04.20191129-3+unity3) resolute; urgency=medium
     and no volume or brightness bubbles any more until the next login:
     notify-osd ended itself and nothing started it again. It now keeps
     running (d/patches/0003, UNITY-20261229-010).
+  * Fix a crash when a bubble goes away while it is still fading in or out
+    (d/patches/0004).
   * Start notify-osd again in the Unity session when it crashes.
 
  -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 29 Dec 2026 18:19:12 +0000

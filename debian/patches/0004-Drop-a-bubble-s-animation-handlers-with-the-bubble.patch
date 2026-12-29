@@ -1,0 +1,88 @@
+Description: Drop a bubble's animation handlers with the bubble
+ The timeline of an animation can outlive its bubble. Its next frame then used
+ the freed bubble, and notify-osd crashed in fade_cb(). Seen once, when the
+ bubble for the volume was replaced many times within a second.
+Author: NeiroNext <mihail.rozshko@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-29
+Index: notify-osd/src/bubble.c
+===================================================================
+--- notify-osd.orig/src/bubble.c
++++ notify-osd/src/bubble.c
+@@ -2771,14 +2771,16 @@ bubble_start_glow_effect (Bubble *self,
+ 					  NULL,
+ 					  NULL);
+ 
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "completed",
+-			  G_CALLBACK (glow_completed_cb),
+-			  self);
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "new-frame",
+-			  G_CALLBACK (glow_cb),
+-			  self);
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "completed",
++				 G_CALLBACK (glow_completed_cb),
++				 self,
++				 0);
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "new-frame",
++				 G_CALLBACK (glow_cb),
++				 self,
++				 0);
+ 
+ 	egg_timeline_start (timeline);
+ }
+@@ -2942,15 +2944,17 @@ bubble_fade_in (Bubble* self,
+ 					  NULL,
+ 					  NULL);
+ 
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "completed",
+-			  G_CALLBACK (fade_in_completed_cb),
+-			  self);
+-
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "new-frame",
+-			  G_CALLBACK (fade_cb),
+-			  self);
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "completed",
++				 G_CALLBACK (fade_in_completed_cb),
++				 self,
++				 0);
++
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "new-frame",
++				 G_CALLBACK (fade_cb),
++				 self,
++				 0);
+ 
+ 	egg_timeline_start (timeline);
+ 
+@@ -2985,14 +2989,16 @@ bubble_fade_out (Bubble* self,
+ 					  NULL,
+ 					  NULL);
+ 
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "completed",
+-			  G_CALLBACK (fade_out_completed_cb),
+-			  self);
+-	g_signal_connect (G_OBJECT (timeline),
+-			  "new-frame",
+-			  G_CALLBACK (fade_cb),
+-			  self);
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "completed",
++				 G_CALLBACK (fade_out_completed_cb),
++				 self,
++				 0);
++	g_signal_connect_object (G_OBJECT (timeline),
++				 "new-frame",
++				 G_CALLBACK (fade_cb),
++				 self,
++				 0);
+ 
+ 	egg_timeline_start (timeline);
+ }
