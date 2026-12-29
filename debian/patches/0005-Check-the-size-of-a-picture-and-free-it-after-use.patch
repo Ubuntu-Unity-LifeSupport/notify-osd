@@ -1,0 +1,283 @@
+Description: Check the size of a picture and free it after use
+ A picture that comes with a notification is checked before it is used. Its
+ data are freed afterwards; notify-osd grew by the size of the picture with
+ each such notification.
+Author: NeiroNext <mihail.rozshko@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-29
+Index: notify-osd/src/Makefile.am
+===================================================================
+--- notify-osd.orig/src/Makefile.am
++++ notify-osd/src/Makefile.am
+@@ -23,6 +23,7 @@ notify_osd_sources =		\
+ 	observer.c		\
+ 	stack.c			\
+ 	held.c			\
++	picture.c		\
+ 	dbus.c			\
+ 	dnd.c			\
+ 	apport.c		\
+@@ -53,6 +54,7 @@ notify_osd_headers =				\
+ 	observer.h				\
+ 	stack.h					\
+ 	held.h					\
++	picture.h				\
+ 	stack-glue.h				\
+ 	dbus.h					\
+ 	dnd.h					\
+Index: notify-osd/src/picture.c
+===================================================================
+--- /dev/null
++++ notify-osd/src/picture.c
+@@ -0,0 +1,38 @@
++/*******************************************************************************
++** picture.c - the picture that a program sends with a notification
++**
++** Copyright 2026 Ubuntu Unity Life Support
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++*******************************************************************************/
++
++#include "picture.h"
++
++/* A copy of the pixels for gdk_pixbuf_new_from_data (); NULL if the numbers do
++ * not belong to a picture with this many bytes. The last row may be shorter
++ * than rowstride. */
++guchar*
++picture_copy_pixels (const GArray* pixels,
++		     gint          width,
++		     gint          height,
++		     gint          rowstride,
++		     gboolean      has_alpha,
++		     gint          bits_per_sample,
++		     gint          n_channels)
++{
++	guint64 row;
++	guint64 size;
++
++	if (!pixels || width <= 0 || height <= 0 || rowstride <= 0
++	    || bits_per_sample != 8 || n_channels != (has_alpha ? 4 : 3))
++		return NULL;
++
++	row = (guint64) width * n_channels;
++	size = (guint64) (height - 1) * rowstride + row;
++	if (row > (guint64) rowstride || size > pixels->len)
++		return NULL;
++
++	return g_memdup2 (pixels->data, size);
++}
+Index: notify-osd/src/picture.h
+===================================================================
+--- /dev/null
++++ notify-osd/src/picture.h
+@@ -0,0 +1,29 @@
++/*******************************************************************************
++** picture.h - the picture that a program sends with a notification
++**
++** Copyright 2026 Ubuntu Unity Life Support
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++*******************************************************************************/
++
++#ifndef __PICTURE_H
++#define __PICTURE_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++guchar*
++picture_copy_pixels (const GArray* pixels,
++		     gint          width,
++		     gint          height,
++		     gint          rowstride,
++		     gboolean      has_alpha,
++		     gint          bits_per_sample,
++		     gint          n_channels);
++
++G_END_DECLS
++
++#endif /* __PICTURE_H */
+Index: notify-osd/src/stack.c
+===================================================================
+--- notify-osd.orig/src/stack.c
++++ notify-osd/src/stack.c
+@@ -41,6 +41,7 @@
+ #include "dialog.h"
+ #include "dnd.h"
+ #include "log.h"
++#include "picture.h"
+ 
+ G_DEFINE_TYPE (Stack, stack, G_TYPE_OBJECT);
+ 
+@@ -721,8 +722,8 @@ static GdkPixbuf*
+ process_dbus_icon_data (GValue *data)
+ {
+ 	GType dbus_icon_t;
+-	GArray *pixels;
+-	int width, height, rowstride, bits_per_sample, n_channels, size;
++	GArray *pixels = NULL;
++	int width, height, rowstride, bits_per_sample, n_channels;
+ 	gboolean has_alpha;
+ 	guchar *copy;
+ 	GdkPixbuf *pixbuf = NULL;
+@@ -752,9 +753,14 @@ process_dbus_icon_data (GValue *data)
+ 					6, &pixels,
+ 					G_MAXUINT);
+ 
+-		size = (height - 1) * rowstride + width *
+-			((n_channels * bits_per_sample + 7) / 8);
+-		copy = (guchar *) g_memdup (pixels->data, size);
++		copy = picture_copy_pixels (pixels, width, height, rowstride,
++					    has_alpha, bits_per_sample,
++					    n_channels);
++		if (pixels)
++			g_array_unref (pixels);
++		if (!copy)
++			return NULL;
++
+ 		pixbuf = gdk_pixbuf_new_from_data(copy, GDK_COLORSPACE_RGB,
+ 						  has_alpha,
+ 						  bits_per_sample,
+Index: notify-osd/tests/Makefile.am
+===================================================================
+--- notify-osd.orig/tests/Makefile.am
++++ notify-osd/tests/Makefile.am
+@@ -10,13 +10,16 @@ noinst_PROGRAMS = test-modules			\
+ 		  test-grow-bubble		\
+ 		  test-scroll-text
+ 
+-check_PROGRAMS = test-modules test-held
+-TESTS = test-modules test-held
++check_PROGRAMS = test-modules test-held test-picture
++TESTS = test-modules test-held test-picture
+ 
+-# GLib only, no display or D-Bus: the package build runs it with TESTS=test-held
++# GLib only, no display or D-Bus: the package build runs them
+ test_held_SOURCES = $(top_srcdir)/src/held.c test-held.c
+ test_held_CFLAGS = -Wall $(GLIB_CFLAGS) -I$(top_srcdir)/src
+ test_held_LDADD = $(GLIB_LIBS)
++test_picture_SOURCES = $(top_srcdir)/src/picture.c test-picture.c
++test_picture_CFLAGS = -Wall $(GLIB_CFLAGS) -I$(top_srcdir)/src
++test_picture_LDADD = $(GLIB_LIBS)
+ 
+ GCOV_CFLAGS = -fprofile-arcs -ftest-coverage
+ 
+@@ -28,6 +31,7 @@ test_modules_SOURCES =						\
+ 	$(top_srcdir)/src/observer.c				\
+ 	$(top_srcdir)/src/stack.c				\
+ 	$(top_srcdir)/src/held.c				\
++	$(top_srcdir)/src/picture.c				\
+ 	$(top_srcdir)/src/dbus.c				\
+ 	$(top_srcdir)/src/dnd.c					\
+ 	$(top_srcdir)/src/apport.c				\
+Index: notify-osd/tests/test-picture.c
+===================================================================
+--- /dev/null
++++ notify-osd/tests/test-picture.c
+@@ -0,0 +1,101 @@
++/*******************************************************************************
++** test-picture.c - unit tests for src/picture.c. GLib only: no display, no
++** D-Bus.
++**
++** This program is free software: you can redistribute it and/or modify it
++** under the terms of the GNU General Public License version 3, as published
++** by the Free Software Foundation.
++*******************************************************************************/
++
++#include <string.h>
++#include <glib.h>
++
++#include "picture.h"
++
++static void
++test_picture_copy (void)
++{
++	static const struct
++	{
++		gint     width, height, rowstride;
++		gboolean has_alpha;
++		gint     bits, channels;
++		guint    length;
++		guint    size;		/* 0: refused */
++	} cases[] =
++	{
++		{ 4, 3, 16, TRUE, 8, 4, 48, 48 },
++		{ 4, 3, 12, FALSE, 8, 3, 36, 36 },
++		{ 1, 1, 4, TRUE, 8, 4, 4, 4 },
++		/* rows with an end that is not used; the last one without it */
++		{ 3, 3, 12, FALSE, 8, 3, 36, 33 },
++		{ 3, 3, 12, FALSE, 8, 3, 33, 33 },
++		{ 4, 3, 16, TRUE, 8, 4, 100, 48 },
++		/* fewer bytes than the numbers say */
++		{ 4, 3, 16, TRUE, 8, 4, 47, 0 },
++		{ 3, 3, 12, FALSE, 8, 3, 32, 0 },
++		{ 4, 3, 16, TRUE, 8, 4, 0, 0 },
++		/* no picture */
++		{ 0, 3, 16, TRUE, 8, 4, 48, 0 },
++		{ 4, 0, 16, TRUE, 8, 4, 48, 0 },
++		{ 4, 3, 0, TRUE, 8, 4, 48, 0 },
++		{ -4, 3, 16, TRUE, 8, 4, 48, 0 },
++		{ 4, -3, 16, TRUE, 8, 4, 48, 0 },
++		{ 4, 3, -16, TRUE, 8, 4, 48, 0 },
++		/* rows that are shorter than the picture is wide */
++		{ 4, 3, 15, TRUE, 8, 4, 48, 0 },
++		/* other formats than GdkPixbuf has */
++		{ 4, 3, 16, TRUE, 16, 4, 96, 0 },
++		{ 4, 3, 16, TRUE, 8, 3, 48, 0 },
++		{ 4, 3, 16, FALSE, 8, 4, 48, 0 },
++		{ 4, 3, 16, TRUE, 8, 0, 48, 0 },
++		{ 4, 3, 16, TRUE, 8, -4, 48, 0 },
++		/* numbers whose product does not fit into an int */
++		{ 65536, 65536, 65536 * 4, TRUE, 8, 4, 48, 0 },
++		{ G_MAXINT, 1, G_MAXINT, TRUE, 8, 4, 48, 0 },
++		{ 1, G_MAXINT, G_MAXINT, TRUE, 8, 4, 48, 0 },
++		{ G_MAXINT, G_MAXINT, G_MAXINT, FALSE, 8, 3, 48, 0 },
++	};
++	guint i;
++
++	for (i = 0; i < G_N_ELEMENTS (cases); i++)
++	{
++		GArray* pixels = g_array_new (FALSE, FALSE, 1);
++		guchar* copy;
++		guint   k;
++
++		for (k = 0; k < cases[i].length; k++)
++		{
++			guchar byte = k;
++
++			g_array_append_val (pixels, byte);
++		}
++
++		g_test_message ("case %u", i);
++		copy = picture_copy_pixels (pixels, cases[i].width, cases[i].height,
++					    cases[i].rowstride, cases[i].has_alpha,
++					    cases[i].bits, cases[i].channels);
++		if (cases[i].size)
++		{
++			g_assert_nonnull (copy);
++			g_assert_cmpmem (copy, cases[i].size, pixels->data, cases[i].size);
++		}
++		else
++			g_assert_null (copy);
++
++		g_free (copy);
++		g_array_unref (pixels);
++	}
++
++	g_assert_null (picture_copy_pixels (NULL, 4, 3, 16, TRUE, 8, 4));
++}
++
++int
++main (int    argc,
++      char** argv)
++{
++	g_test_init (&argc, &argv, NULL);
++	g_test_add_func ("/picture/copy", test_picture_copy);
++
++	return g_test_run ();
++}

@@ -1,3 +1,12 @@
+notify-osd (0.9.35+20.04.20191129-3+unity4) resolute; urgency=medium
+
+  * Check the size of a picture that comes with a notification, and free
+    its data after use: notify-osd grew with each such picture
+    (d/patches/0005, UNITY-20261229-015).
+  * debian/rules: run the new unit test test-picture at build time.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 29 Dec 2026 21:09:41 +0000
+
 notify-osd (0.9.35+20.04.20191129-3+unity3) resolute; urgency=medium
 
   * After 500 notifications in one session there were no notifications

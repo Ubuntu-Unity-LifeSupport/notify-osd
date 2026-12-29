@@ -2,3 +2,4 @@
 0002-Hold-notifications-that-arrive-while-the-screen-is-l.patch
 0003-Don-t-quit-after-500-notifications.patch
 0004-Drop-a-bubble-s-animation-handlers-with-the-bubble.patch
+0005-Check-the-size-of-a-picture-and-free-it-after-use.patch
