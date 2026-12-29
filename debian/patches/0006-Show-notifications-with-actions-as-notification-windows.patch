@@ -1,0 +1,1889 @@
+Description: Show notifications with actions as notification windows
+ A notification with buttons, or one that must not go away by itself, was an
+ old dialog box in the middle of the screen, which took the keyboard: a space
+ or Enter of somebody who was typing answered it. It is now a window in the
+ look of a bubble, under the place of the bubbles, that does not take the
+ keyboard, unless it is urgent and a full-screen window is there. Several are
+ in one column, and those that do not fit wait. One that is not urgent waits
+ while a full-screen window covers the place.
+ .
+ CloseNotification() closes such a window, for its sender only.
+ .
+ A picture under the name image-data is shown, in bubbles too.
+Author: NeiroNext <mihail.rozshko@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-29
+Index: notify-osd/po/POTFILES.in
+===================================================================
+--- notify-osd.orig/po/POTFILES.in
++++ notify-osd/po/POTFILES.in
+@@ -1 +1,2 @@
+ src/held.c
++src/actions.c
+Index: notify-osd/src/Makefile.am
+===================================================================
+--- notify-osd.orig/src/Makefile.am
++++ notify-osd/src/Makefile.am
+@@ -17,7 +17,7 @@ notify_osd_PROGRAMS = \
+ notify_osd_sources =		\
+ 	bubble.c		\
+ 	defaults.c		\
+-	dialog.c		\
++	actions.c		\
+ 	notification.c		\
+ 	main.c			\
+ 	observer.c		\
+@@ -49,7 +49,7 @@ notify_osd_sources =		\
+ notify_osd_headers =				\
+ 	bubble.h				\
+ 	defaults.h				\
+-	dialog.h				\
++	actions.h				\
+ 	notification.h				\
+ 	observer.h				\
+ 	stack.h					\
+@@ -121,7 +121,7 @@ BUILT_SOURCES =		\
+ 
+ EXTRA_DIST =		\
+ 	notify-osd.xml	\
+-	dialog.c	\
++	actions.c	\
+ 	display.c	\
+ 	$(NULL)
+ 
+Index: notify-osd/src/actions.c
+===================================================================
+--- /dev/null
++++ notify-osd/src/actions.c
+@@ -0,0 +1,998 @@
++/*
++ * actions.c - windows for notifications that a person can answer
++ *
++ * A notification with actions, or one that must not go away by itself, is a
++ * window in the look of a bubble, in a column under the place of the bubbles.
++ * It does not take the keyboard by itself (but for an urgent one over a
++ * full-screen window), and while no button was chosen with Tab, keys do
++ * nothing in it: what somebody is typing must not answer it.
++ *
++ * Copyright 2026 Ubuntu Unity Life Support
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3, as published
++ * by the Free Software Foundation.
++ */
++
++#include "config.h"
++
++#include <libintl.h>
++
++#include "actions.h"
++#include "dbus.h"
++#include "dnd.h"
++#include "util.h"
++
++#define _(text) gettext (text)
++
++#define REASON_DISMISSED 2
++#define REASON_CLOSED    3
++
++/* a window that has just come or moved takes no answer for this long */
++#define GUARD_TIME       (300 * G_TIME_SPAN_MILLISECOND)
++
++#define BODY_LINES       10
++#define BODY_LINES_MIN   3
++#define TITLE_LINES      3
++#define BUTTONS_IN_A_ROW 3
++
++typedef struct
++{
++	Defaults*  defaults;
++	guint      id;
++	gchar*     sender;
++	gboolean   urgent;
++	gboolean   resident;
++	gchar**    actions; /* as the program gave them */
++	GtkWidget* window;
++	GtkWidget* first;   /* the button that Tab goes to first */
++	GtkWidget* message; /* the button of the default action, or NULL */
++	GtkWidget* icon;    /* the box of it */
++	GtkWidget* app;
++	GtkWidget* title;
++	GtkWidget* body;    /* its label */
++	GtkWidget* scrolled; /* around the label of a long text, or NULL */
++	GtkWidget* more;    /* "2 more", in the lowest window */
++	GtkWidget* top;     /* all that is above the program's buttons */
++	gint       top_height;
++	gint       text_width;
++	gint       max_text_height;
++	gint64     pressed_at;
++	gint       x;
++	gint       y;
++	gint64     moved_at;
++} ActionWindow;
++
++static GList* windows  = NULL; /* of ActionWindow, from the top down */
++static guint  hold_timer = 0;
++
++/* The place of the column. It stays while a window is open, so that none moves
++ * to another monitor under the hand. */
++static struct
++{
++	gboolean valid;
++	gint     x;
++	gint     top;     /* of the bubbles */
++	gint     y;       /* of the first window */
++	gint     bottom;
++} column;
++
++static void actions_layout (void);
++
++static ActionWindow*
++find_window (guint id)
++{
++	GList* l;
++
++	for (l = windows; l; l = l->next)
++		if (((ActionWindow*) l->data)->id == id)
++			return l->data;
++
++	return NULL;
++}
++
++static void
++remove_window (ActionWindow* self,
++	       guint         reason)
++{
++	windows = g_list_remove (windows, self);
++
++	if (reason)
++		dbus_send_close_signal (self->sender, self->id, reason);
++
++	gtk_widget_destroy (self->window);
++	g_strfreev (self->actions);
++	g_free (self->sender);
++	g_free (self);
++
++	actions_layout ();
++}
++
++static void
++on_pressed (GtkButton*    button G_GNUC_UNUSED,
++	    ActionWindow* self)
++{
++	self->pressed_at = g_get_monotonic_time ();
++}
++
++/* TRUE if a click can be meant for what this window shows: with the mouse the
++ * press counts, not the release */
++static gboolean
++takes_answer (ActionWindow* self)
++{
++	GdkEvent* event = gtk_get_current_event ();
++	gint64    when = event && event->type == GDK_BUTTON_RELEASE
++			 ? self->pressed_at : g_get_monotonic_time ();
++
++	if (event)
++		gdk_event_free (event);
++	return when - self->moved_at >= GUARD_TIME;
++}
++
++static void
++on_action_clicked (GtkButton*    button,
++		   ActionWindow* self)
++{
++	if (!takes_answer (self))
++		return;
++
++	dbus_send_action_signal (self->sender, self->id,
++				 g_object_get_data (G_OBJECT (button), "action"));
++
++	if (!self->resident)
++		remove_window (self, REASON_CLOSED);
++}
++
++static void
++on_close_clicked (GtkButton*    button G_GNUC_UNUSED,
++		  ActionWindow* self)
++{
++	if (takes_answer (self))
++		remove_window (self, REASON_DISMISSED);
++}
++
++static gboolean
++on_delete (GtkWidget*    window G_GNUC_UNUSED,
++	   GdkEvent*     event G_GNUC_UNUSED,
++	   ActionWindow* self)
++{
++	remove_window (self, REASON_DISMISSED);
++	return TRUE;
++}
++
++static gboolean
++on_key_press (GtkWidget*    window,
++	      GdkEventKey*  event,
++	      ActionWindow* self)
++{
++	if (self->scrolled
++	    && (event->keyval == GDK_KEY_Page_Up || event->keyval == GDK_KEY_Page_Down))
++	{
++		gboolean done;
++
++		g_signal_emit_by_name (self->scrolled, "scroll-child",
++				       event->keyval == GDK_KEY_Page_Up
++				       ? GTK_SCROLL_PAGE_BACKWARD : GTK_SCROLL_PAGE_FORWARD,
++				       FALSE, &done);
++		return TRUE;
++	}
++
++	if (gtk_window_get_focus (GTK_WINDOW (window)))
++	{
++		if (event->keyval != GDK_KEY_Escape)
++			return FALSE;
++
++		remove_window (self, REASON_DISMISSED);
++		return TRUE;
++	}
++
++	if (event->keyval == GDK_KEY_Tab || event->keyval == GDK_KEY_ISO_Left_Tab)
++		gtk_widget_grab_focus (self->first);
++
++	return TRUE;
++}
++
++/* The window manager may give us the focus when another window closes. No
++ * button is chosen then: a space or Enter meant for that window is lost here. */
++static gboolean
++on_focus_change (GtkWidget*     window,
++		 GdkEventFocus* event G_GNUC_UNUSED,
++		 gpointer       data G_GNUC_UNUSED)
++{
++	gtk_window_set_focus (GTK_WINDOW (window), NULL);
++	return FALSE;
++}
++
++/* the colour of the bubbles, which follows the wallpaper */
++static gchar*
++get_colour (Defaults* d)
++{
++	gchar*  name = defaults_get_bubble_bg_color (d);
++	GdkRGBA rgb = { 0.07, 0.07, 0.07, 1.0 };
++	gdouble h, s, v;
++
++	if (name)
++		gdk_rgba_parse (&rgb, name);
++	g_free (name);
++
++	/* as in bubble.c, _refresh_background() */
++	gtk_rgb_to_hsv (rgb.red, rgb.green, rgb.blue, &h, &s, &v);
++	gtk_hsv_to_rgb (h, s * (2.0 - s), MIN (v, 0.4), &rgb.red, &rgb.green, &rgb.blue);
++
++	return g_strdup_printf ("%d, %d, %d", (gint) (rgb.red * 255),
++				(gint) (rgb.green * 255), (gint) (rgb.blue * 255));
++}
++
++static void
++load_style (Defaults* d)
++{
++	static GtkCssProvider* provider = NULL;
++	static gchar*          loaded = NULL;
++	gchar*                 colour = get_colour (d);
++	gchar*                 css;
++
++	if (g_strcmp0 (colour, loaded) == 0)
++	{
++		g_free (colour);
++		return;
++	}
++	g_free (loaded);
++	loaded = colour;
++
++	if (!provider)
++	{
++		provider = gtk_css_provider_new ();
++		gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
++							   GTK_STYLE_PROVIDER (provider),
++							   GTK_STYLE_PROVIDER_PRIORITY_USER);
++	}
++
++	css = g_strdup_printf (
++		"window.notify-osd-actions { background: transparent; }\n"
++		"window.notify-osd-actions.opaque { background: rgb(%s); }\n"
++		".notify-osd-actions .bubble {"
++		" background: rgba(%s, 0.9); border: 1px solid rgba(255, 255, 255, 0.15);"
++		" border-radius: %dpx; padding: %dpx; }\n"
++		".notify-osd-actions label { color: #eaeaea; }\n"
++		".notify-osd-actions .app { color: #c0c0c0; font-size: 80%%; }\n"
++		".notify-osd-actions .title { color: #ffffff; font-weight: bold; }\n"
++		".notify-osd-actions .body { font-size: 90%%; }\n"
++		".notify-osd-actions scrolledwindow, .notify-osd-actions viewport"
++		" { background: transparent; border: none; }\n"
++		".notify-osd-actions scrollbar, .notify-osd-actions scrollbar trough"
++		" { background: transparent; border: none; box-shadow: none; }\n"
++		".notify-osd-actions scrollbar slider {"
++		" background: rgba(255, 255, 255, 0.4); border: none; border-radius: 1em;"
++		" min-width: 0.3em; min-height: 2em; margin: 0 0.1em 0 0.6em; }\n"
++		".notify-osd-actions scrollbar:hover slider, .notify-osd-actions scrollbar slider:active {"
++		" background: rgba(255, 255, 255, 0.6); min-width: 0.6em; margin-left: 0.3em; }\n"
++		".notify-osd-actions scrollbar.left slider { margin: 0 0.6em 0 0.1em; }\n"
++		".notify-osd-actions scrollbar.left:hover slider, .notify-osd-actions scrollbar.left slider:active {"
++		" margin-right: 0.3em; }\n"
++		".notify-osd-actions undershoot, .notify-osd-actions overshoot"
++		" { border: none; box-shadow: none; outline: none; padding: 0; background: none; }\n"
++		".notify-osd-actions undershoot.top {"
++		" background: linear-gradient(to bottom, rgb(%s), rgba(%s, 0)) top / 100%% 1.3em no-repeat; }\n"
++		".notify-osd-actions undershoot.bottom {"
++		" background: linear-gradient(to top, rgb(%s), rgba(%s, 0)) bottom / 100%% 1.3em no-repeat; }\n"
++		".notify-osd-actions button { background: rgba(255, 255, 255, 0.14); color: #ffffff;"
++		" border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 4px;"
++		" box-shadow: none; text-shadow: none; }\n"
++		".notify-osd-actions button label { color: #ffffff; }\n"
++		".notify-osd-actions button:hover { background: rgba(255, 255, 255, 0.24); }\n"
++		".notify-osd-actions button:active { background: rgba(255, 255, 255, 0.08); }\n"
++		".notify-osd-actions button:focus { border-color: #ffffff; outline: none; }\n"
++		".notify-osd-actions button.plain { background: transparent;"
++		" border-color: transparent; padding: 0; }\n"
++		".notify-osd-actions button.plain:focus { border-color: #ffffff; }\n"
++		".notify-osd-actions button.plain:hover { background: rgba(255, 255, 255, 0.1); }\n",
++		colour, colour,
++		EM2PIXELS (defaults_get_bubble_corner_radius (d, TRUE), d),
++		EM2PIXELS (defaults_get_margin_size (d), d) * 2 / 3,
++		colour, colour, colour, colour);
++	gtk_css_provider_load_from_data (provider, css, -1, NULL);
++	g_free (css);
++}
++
++static void
++add_class (GtkWidget*   widget,
++	   const gchar* name)
++{
++	gtk_style_context_add_class (gtk_widget_get_style_context (widget), name);
++}
++
++/* the same rules as for the icon of a bubble */
++static GdkPixbuf*
++load_icon (const gchar* name,
++	   gint         size)
++{
++	GtkIconTheme* theme = gtk_icon_theme_get_default ();
++	GdkPixbuf*    pixbuf = NULL;
++	gchar*        path = NULL;
++	gchar*        special;
++
++	if (!name || !*name)
++		return NULL;
++
++	if (g_str_has_prefix (name, "file://"))
++		path = g_filename_from_uri (name, NULL, NULL);
++	else if (g_path_is_absolute (name))
++		path = g_strdup (name);
++
++	if (path)
++	{
++		pixbuf = gdk_pixbuf_new_from_file_at_scale (path, size, size, TRUE, NULL);
++		g_free (path);
++		return pixbuf;
++	}
++
++	special = g_strconcat ("notification-", name, NULL);
++	pixbuf = gtk_icon_theme_load_icon (theme, special, size,
++					   GTK_ICON_LOOKUP_FORCE_SIZE, NULL);
++	if (!pixbuf)
++		pixbuf = gtk_icon_theme_load_icon (theme, name, size,
++						   GTK_ICON_LOOKUP_GENERIC_FALLBACK
++						   | GTK_ICON_LOOKUP_FORCE_SIZE, NULL);
++	g_free (special);
++
++	return pixbuf;
++}
++
++static GtkWidget*
++new_icon (Defaults*    d,
++	  GtkWidget*   window,
++	  const gchar* name,
++	  GdkPixbuf*   given)
++{
++	gint             scale = gtk_widget_get_scale_factor (window);
++	gint             size = EM2PIXELS (defaults_get_icon_size (d), d) * scale;
++	GdkPixbuf*       pixbuf;
++	cairo_surface_t* surface;
++	GtkWidget*       image;
++
++	if (given)
++	{
++		gint w = gdk_pixbuf_get_width (given);
++		gint h = gdk_pixbuf_get_height (given);
++
++		pixbuf = gdk_pixbuf_scale_simple (given,
++						  w >= h ? size : MAX (1, size * w / h),
++						  h >= w ? size : MAX (1, size * h / w),
++						  GDK_INTERP_BILINEAR);
++	}
++	else
++		pixbuf = load_icon (name, size);
++
++	if (!pixbuf)
++		return NULL;
++
++	surface = gdk_cairo_surface_create_from_pixbuf (pixbuf, scale, NULL);
++	image = gtk_image_new_from_surface (surface);
++	cairo_surface_destroy (surface);
++	g_object_unref (pixbuf);
++	gtk_widget_set_valign (image, GTK_ALIGN_START);
++
++	return image;
++}
++
++static gboolean
++on_query_tooltip (GtkWidget*  label,
++		  gint        x G_GNUC_UNUSED,
++		  gint        y G_GNUC_UNUSED,
++		  gboolean    keyboard G_GNUC_UNUSED,
++		  GtkTooltip* tooltip,
++		  gpointer    data G_GNUC_UNUSED)
++{
++	if (!pango_layout_is_ellipsized (gtk_label_get_layout (GTK_LABEL (label))))
++		return FALSE;
++
++	gtk_tooltip_set_text (tooltip, gtk_label_get_text (GTK_LABEL (label)));
++	return TRUE;
++}
++
++static GtkWidget*
++new_label (const gchar* text,
++	   const gchar* class)
++{
++	GtkWidget* label = gtk_label_new (text);
++
++	gtk_label_set_xalign (GTK_LABEL (label), 0.0f);
++	gtk_label_set_yalign (GTK_LABEL (label), 0.0f);
++	gtk_label_set_line_wrap (GTK_LABEL (label), TRUE);
++	gtk_label_set_line_wrap_mode (GTK_LABEL (label), PANGO_WRAP_WORD_CHAR);
++	gtk_label_set_max_width_chars (GTK_LABEL (label), 1);
++	gtk_widget_set_hexpand (label, TRUE);
++	add_class (label, class);
++
++	return label;
++}
++
++/* at most so many lines, and the whole text as a tooltip if it is cut */
++static GtkWidget*
++new_short_label (const gchar* class,
++		 gint         lines)
++{
++	GtkWidget* label = new_label ("", class);
++
++	gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
++	gtk_label_set_lines (GTK_LABEL (label), lines);
++	gtk_widget_set_has_tooltip (label, TRUE);
++	g_signal_connect (label, "query-tooltip", G_CALLBACK (on_query_tooltip), NULL);
++
++	return label;
++}
++
++/* the limit of lines is for each paragraph, so there must be only one */
++static void
++set_short_text (GtkWidget*   label,
++		const gchar* text)
++{
++	gchar* line = g_strdelimit (g_strdup (text ? text : ""), "\r\n", ' ');
++
++	gtk_label_set_text (GTK_LABEL (label), line);
++	gtk_widget_set_visible (label, *line != '\0');
++	g_free (line);
++}
++
++/* below the two places for bubbles; y: from defaults_get_top_corner () */
++static gint
++get_column_top (Defaults*  d,
++		GdkScreen* screen,
++		gint       y)
++{
++	return y + EM2PIXELS (defaults_get_bubble_shadow_size (d, gdk_screen_is_composited (screen)), d)
++	       + 2 * (EM2PIXELS (defaults_get_icon_size (d), d)
++		      + 2 * EM2PIXELS (defaults_get_margin_size (d), d)
++		      + EM2PIXELS (defaults_get_bubble_vert_gap (d), d));
++}
++
++/* BODY_LINES, or less on a low screen. rows: of buttons. */
++static gint
++get_max_text_height (Defaults* d,
++		     gint      rows)
++{
++	GdkScreen* screen;
++	gint       x, y, room;
++
++	defaults_get_top_corner (d, &screen, &x, &y);
++	/* all but the text takes about 7 em and 3 em for each row of buttons */
++	room = y + defaults_get_desktop_height (d) - get_column_top (d, screen, y)
++	       - EM2PIXELS ((7.0f + 3.0f * rows), d);
++
++	return CLAMP (room, EM2PIXELS (1.3f * BODY_LINES_MIN, d), EM2PIXELS (1.3f * BODY_LINES, d));
++}
++
++static GtkWidget*
++new_scrolled (GtkWidget* label,
++	      gint       height)
++{
++	GtkWidget* scrolled = gtk_scrolled_window_new (NULL, NULL);
++
++	gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scrolled),
++					GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
++	gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scrolled), FALSE);
++	gtk_scrolled_window_set_min_content_height (GTK_SCROLLED_WINDOW (scrolled), height);
++	gtk_container_add (GTK_CONTAINER (scrolled), label);
++
++	return scrolled;
++}
++
++/* A click must not leave the focus on a button: the next space of somebody who
++ * types would press it. */
++static void
++prepare_button (ActionWindow* self,
++		GtkWidget*    button)
++{
++	gtk_widget_set_focus_on_click (button, FALSE);
++	g_signal_connect (button, "pressed", G_CALLBACK (on_pressed), self);
++}
++
++static void
++connect_action (ActionWindow* self,
++		GtkWidget*    button,
++		const gchar*  action)
++{
++	prepare_button (self, button);
++	g_object_set_data_full (G_OBJECT (button), "action", g_strdup (action), g_free);
++	g_signal_connect (button, "clicked", G_CALLBACK (on_action_clicked), self);
++}
++
++static gint
++count_button_rows (gchar** actions)
++{
++	gint n = 0;
++	gint i;
++
++	for (i = 0; actions[i] && actions[i + 1]; i += 2)
++		if (g_strcmp0 (actions[i], "default") != 0)
++			n++;
++
++	return n > BUTTONS_IN_A_ROW ? n : MIN (n, 1);
++}
++
++/* the program's buttons; NULL if there are none but "default" */
++static GtkWidget*
++new_buttons (ActionWindow* self,
++	     gchar**       actions,
++	     gint          spacing)
++{
++	GtkWidget* box;
++	gint       rows = count_button_rows (actions);
++	gint       i;
++
++	if (rows == 0)
++		return NULL;
++
++	box = gtk_box_new (rows > 1 ? GTK_ORIENTATION_VERTICAL
++				    : GTK_ORIENTATION_HORIZONTAL, spacing);
++	gtk_box_set_homogeneous (GTK_BOX (box), TRUE);
++
++	for (i = 0; actions[i] && actions[i + 1]; i += 2)
++	{
++		GtkWidget* button;
++		GtkWidget* label;
++
++		if (g_strcmp0 (actions[i], "default") == 0)
++			continue;
++
++		button = gtk_button_new_with_label (actions[i + 1]);
++		label = gtk_bin_get_child (GTK_BIN (button));
++		gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
++		gtk_label_set_max_width_chars (GTK_LABEL (label), 1);
++		gtk_widget_set_hexpand (label, TRUE);
++		gtk_widget_set_tooltip_text (button, actions[i + 1]);
++		connect_action (self, button, actions[i]);
++		gtk_box_pack_start (GTK_BOX (box), button, TRUE, TRUE, 0);
++	}
++
++	return box;
++}
++
++static gboolean
++same_actions (gchar** a,
++	      gchar** b)
++{
++	gint i;
++
++	for (i = 0; a[i] && b[i]; i++)
++		if (!g_str_equal (a[i], b[i]))
++			return FALSE;
++
++	return !a[i] && !b[i];
++}
++
++/* The widgets for self->actions, without texts. With a default action the
++ * message is a button; a text that can be scrolled is not inside of it, or the
++ * wheel and the scroll bar would not work. */
++static void
++build_window (ActionWindow* self,
++	      gboolean      scrolls)
++{
++	Defaults*    d = self->defaults;
++	gint         gap = EM2PIXELS (defaults_get_margin_size (d), d) / 2;
++	const gchar* default_action = NULL;
++	GtkWidget*   outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, gap);
++	GtkWidget*   top = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, gap);
++	GtkWidget*   message = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2 * gap);
++	GtkWidget*   text = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
++	GtkWidget*   heading = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
++	GtkWidget*   close;
++	GtkWidget*   widget;
++	gint         i;
++
++	widget = gtk_bin_get_child (GTK_BIN (self->window));
++	if (widget)
++		gtk_widget_destroy (widget);
++
++	for (i = 0; self->actions[i] && self->actions[i + 1]; i += 2)
++		if (g_strcmp0 (self->actions[i], "default") == 0)
++			default_action = self->actions[i];
++
++	add_class (outer, "bubble");
++	self->first = NULL;
++	self->icon = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
++	self->app = new_short_label ("app", 1);
++	self->title = new_short_label ("title", TITLE_LINES);
++	self->body = new_label ("", "body");
++	self->scrolled = scrolls ? new_scrolled (self->body, self->max_text_height) : NULL;
++
++	gtk_box_pack_start (GTK_BOX (message), self->icon, FALSE, FALSE, 0);
++	gtk_box_pack_start (GTK_BOX (heading), self->app, FALSE, FALSE, 0);
++	gtk_box_pack_start (GTK_BOX (heading), self->title, FALSE, FALSE, 0);
++	if (default_action && scrolls)
++	{
++		widget = gtk_button_new ();
++		gtk_container_add (GTK_CONTAINER (widget), heading);
++		self->first = heading = widget;
++	}
++	gtk_box_pack_start (GTK_BOX (text), heading, FALSE, FALSE, 0);
++	gtk_box_pack_start (GTK_BOX (text), scrolls ? self->scrolled : self->body, FALSE, FALSE, 0);
++	gtk_box_pack_start (GTK_BOX (message), text, TRUE, TRUE, 0);
++	if (default_action && !scrolls)
++	{
++		widget = gtk_button_new ();
++		gtk_container_add (GTK_CONTAINER (widget), message);
++		self->first = message = widget;
++	}
++	if (default_action)
++	{
++		add_class (self->first, "plain");
++		connect_action (self, self->first, default_action);
++	}
++	self->message = self->first;
++	gtk_box_pack_start (GTK_BOX (top), message, TRUE, TRUE, 0);
++
++	close = gtk_button_new_from_icon_name ("window-close-symbolic", GTK_ICON_SIZE_MENU);
++	add_class (close, "plain");
++	gtk_widget_set_valign (close, GTK_ALIGN_START);
++	atk_object_set_name (gtk_widget_get_accessible (close), _("Close"));
++	prepare_button (self, close);
++	g_signal_connect (close, "clicked", G_CALLBACK (on_close_clicked), self);
++	gtk_box_pack_end (GTK_BOX (top), close, FALSE, FALSE, 0);
++	if (!self->first)
++		self->first = close;
++	gtk_box_pack_start (GTK_BOX (outer), top, FALSE, FALSE, 0);
++	self->top = top;
++	if (self->top_height)
++		gtk_widget_set_size_request (top, -1, self->top_height);
++
++	widget = new_buttons (self, self->actions, gap);
++	if (widget)
++	{
++		GList* buttons = gtk_container_get_children (GTK_CONTAINER (widget));
++
++		self->first = buttons->data;
++		g_list_free (buttons);
++		gtk_box_pack_start (GTK_BOX (outer), widget, FALSE, FALSE, 0);
++	}
++
++	self->more = new_label ("", "app");
++	gtk_box_pack_start (GTK_BOX (outer), self->more, FALSE, FALSE, 0);
++
++	gtk_container_add (GTK_CONTAINER (self->window), outer);
++	gtk_widget_show_all (outer);
++	gtk_widget_hide (self->more);
++	gtk_window_set_focus (GTK_WINDOW (self->window), NULL);
++}
++
++static void
++set_contents (ActionWindow* self,
++	      const gchar*  app_name,
++	      const gchar*  title,
++	      const gchar*  body,
++	      const gchar*  icon,
++	      GdkPixbuf*    pixbuf)
++{
++	GtkWidget* widget;
++	GList*     old = gtk_container_get_children (GTK_CONTAINER (self->icon));
++
++	g_list_free_full (old, (GDestroyNotify) gtk_widget_destroy);
++	widget = new_icon (self->defaults, self->window, icon, pixbuf);
++	if (widget)
++	{
++		gtk_container_add (GTK_CONTAINER (self->icon), widget);
++		gtk_widget_show (widget);
++	}
++	gtk_widget_set_visible (self->icon, widget != NULL);
++
++	set_short_text (self->app, app_name);
++	set_short_text (self->title, title);
++	gtk_label_set_text (GTK_LABEL (self->body), body);
++	gtk_widget_set_visible (self->scrolled ? self->scrolled : self->body, *body != '\0');
++	if (self->message)
++		atk_object_set_name (gtk_widget_get_accessible (self->message), title);
++}
++
++/* The window grows with its text, but it does not shrink: the buttons, and the
++ * windows below, would jump up and down with each update. When it grows, a
++ * click may be meant for what was there before. */
++static void
++keep_height (ActionWindow* self)
++{
++	GtkStyleContext* context = gtk_widget_get_style_context (gtk_bin_get_child (GTK_BIN (self->window)));
++	GtkBorder        padding;
++	GtkBorder        border;
++	gint             width;
++	gint             height;
++
++	gtk_style_context_get_padding (context, gtk_style_context_get_state (context), &padding);
++	gtk_style_context_get_border (context, gtk_style_context_get_state (context), &border);
++	width = EM2PIXELS (defaults_get_bubble_width (self->defaults), self->defaults)
++		- padding.left - padding.right - border.left - border.right;
++
++	gtk_widget_get_preferred_height_for_width (self->top, width, NULL, &height);
++	if (height <= self->top_height)
++		return;
++
++	self->top_height = height;
++	gtk_widget_set_size_request (self->top, -1, height);
++	self->moved_at = g_get_monotonic_time ();
++}
++
++/* An update with the same buttons changes the texts and the icon only: the
++ * buttons, the focus and the place in a long text stay. A program that shows
++ * its progress many times a second could never be answered otherwise. */
++static void
++fill_window (ActionWindow* self,
++	     const gchar*  app_name,
++	     const gchar*  title,
++	     const gchar*  body,
++	     const gchar*  icon,
++	     GdkPixbuf*    pixbuf,
++	     gchar**       actions)
++{
++	Defaults*  d = self->defaults;
++	gchar*     filtered = filter_text (body);
++	AtkObject* accessible;
++	gint       height;
++
++	if (!filtered)
++		filtered = g_strdup ("");
++
++	if (!self->actions || !same_actions (self->actions, actions))
++	{
++		g_strfreev (self->actions);
++		self->actions = g_strdupv (actions);
++		self->text_width = EM2PIXELS ((defaults_get_bubble_width (d)
++					       - defaults_get_icon_size (d)
++					       - 4 * defaults_get_margin_size (d)), d);
++		self->max_text_height = get_max_text_height (d, count_button_rows (actions));
++		/* new buttons under the pointer are as good as a moved window */
++		self->moved_at = g_get_monotonic_time ();
++		self->top_height = 0;
++		build_window (self, FALSE);
++	}
++
++	set_contents (self, app_name, title, filtered, icon, pixbuf);
++	gtk_widget_get_preferred_height_for_width (self->body, self->text_width, NULL, &height);
++	if (height > self->max_text_height && !self->scrolled)
++	{
++		/* once: it stays so when the text gets short again */
++		self->moved_at = g_get_monotonic_time ();
++		build_window (self, TRUE);
++		set_contents (self, app_name, title, filtered, icon, pixbuf);
++	}
++	keep_height (self);
++
++	gtk_window_set_title (GTK_WINDOW (self->window),
++			      app_name && *app_name ? app_name : title);
++	accessible = gtk_widget_get_accessible (self->window);
++	atk_object_set_role (accessible, ATK_ROLE_NOTIFICATION);
++	atk_object_set_name (accessible, title);
++
++	g_free (filtered);
++}
++
++static GtkWidget*
++new_window (ActionWindow* self)
++{
++	GtkWidget* window = gtk_window_new (GTK_WINDOW_TOPLEVEL);
++	GtkWindow* w = GTK_WINDOW (window);
++	GdkScreen* screen = gtk_widget_get_screen (window);
++	GdkVisual* visual = gdk_screen_get_rgba_visual (screen);
++
++	add_class (window, "notify-osd-actions");
++	if (visual && gdk_screen_is_composited (screen))
++		gtk_widget_set_visual (window, visual);
++	else
++		add_class (window, "opaque");
++
++	/* Not override-redirect: the lock screen covers what the window
++	 * manager knows. It stays in the switcher, the only way to it without
++	 * a mouse. */
++	gtk_window_set_type_hint (w, GDK_WINDOW_TYPE_HINT_NOTIFICATION);
++	gtk_window_set_decorated (w, FALSE);
++	gtk_window_set_resizable (w, FALSE);
++	gtk_window_set_keep_above (w, TRUE);
++	gtk_window_stick (w);
++	gtk_window_set_focus_on_map (w, FALSE);
++	gtk_widget_set_size_request (window,
++				     EM2PIXELS (defaults_get_bubble_width (self->defaults),
++						self->defaults), -1);
++
++	g_signal_connect (window, "delete-event", G_CALLBACK (on_delete), self);
++	g_signal_connect (window, "key-press-event", G_CALLBACK (on_key_press), self);
++	g_signal_connect (window, "focus-in-event", G_CALLBACK (on_focus_change), NULL);
++	g_signal_connect (window, "focus-out-event", G_CALLBACK (on_focus_change), NULL);
++
++	return window;
++}
++
++static gboolean
++on_hold_timer (gpointer data G_GNUC_UNUSED)
++{
++	hold_timer = 0;
++	actions_layout ();
++	return G_SOURCE_REMOVE;
++}
++
++static void
++place_column (Defaults* d)
++{
++	GdkScreen* screen;
++	gint       y;
++
++	defaults_get_top_corner (d, &screen, &column.x, &y);
++	column.x += EM2PIXELS (defaults_get_bubble_shadow_size (d, gdk_screen_is_composited (screen)), d);
++	column.top = y + EM2PIXELS (defaults_get_bubble_shadow_size (d, gdk_screen_is_composited (screen)), d);
++	column.y = get_column_top (d, screen, y);
++	column.bottom = column.top - EM2PIXELS (defaults_get_bubble_vert_gap (d), d)
++			+ defaults_get_desktop_height (d);
++	column.valid = TRUE;
++}
++
++static void
++on_screen_changed (void)
++{
++	column.valid = FALSE;
++	actions_layout ();
++}
++
++/* Shows as many windows as fit into the column, the first one always. Those
++ * that do not fit wait for their turn, and those that are not urgent wait
++ * while a full-screen window covers the place. */
++static void
++actions_layout (void)
++{
++	Defaults*     d;
++	GList*        l;
++	ActionWindow* last = NULL;
++	gint          x, y, width, gap;
++	gint          waiting = 0;
++	gint          held = 0;
++	gboolean      full = FALSE;
++	gboolean      covered;
++
++	if (!windows)
++		return;
++
++	d = ((ActionWindow*) windows->data)->defaults;
++	gap = EM2PIXELS (defaults_get_bubble_vert_gap (d), d);
++	width = EM2PIXELS (defaults_get_bubble_width (d), d);
++
++	for (l = windows; l; l = l->next)
++		if (gtk_widget_get_visible (((ActionWindow*) l->data)->window))
++			break;
++	if (!l || !column.valid)
++		place_column (d);
++	x = column.x;
++	y = column.y;
++
++	covered = dnd_has_fullscreen_window_at (x, column.top);
++
++	for (l = windows; l; l = l->next)
++	{
++		ActionWindow* self = l->data;
++		gint          height;
++		/* "2 more" may come under this one */
++		gint          line = l->next ? EM2PIXELS (1.5f, d) : 0;
++		gboolean      visible = gtk_widget_get_visible (self->window);
++
++		gtk_widget_hide (self->more);
++
++		if (!visible && covered && !self->urgent)
++		{
++			held++;
++			continue;
++		}
++
++		gtk_widget_get_preferred_height_for_width (self->window, width, NULL, &height);
++		if (last && (full || y + height + gap + line > column.bottom))
++		{
++			full = TRUE;
++			waiting++;
++			if (visible)
++				gtk_widget_hide (self->window);
++			continue;
++		}
++
++		if (!visible || self->x != x || self->y != y)
++		{
++			self->x = x;
++			self->y = y;
++			self->moved_at = g_get_monotonic_time ();
++			gtk_window_move (GTK_WINDOW (self->window), x, y);
++		}
++		if (!visible)
++		{
++			/* The window manager puts a window without the focus
++			 * under a full-screen one, where nobody sees it. */
++			gtk_window_set_focus_on_map (GTK_WINDOW (self->window),
++						     covered && self->urgent);
++			gtk_widget_show (self->window);
++			gtk_window_set_focus (GTK_WINDOW (self->window), NULL);
++		}
++
++		y += height + gap;
++		last = self;
++	}
++
++	if (last && waiting)
++	{
++		gchar* text = g_strdup_printf (ngettext ("%d more", "%d more", waiting), waiting);
++
++		gtk_label_set_text (GTK_LABEL (last->more), text);
++		gtk_widget_show (last->more);
++		g_free (text);
++	}
++
++	if (held && !hold_timer)
++		hold_timer = g_timeout_add_seconds (2, on_hold_timer, NULL);
++}
++
++void
++actions_show (Defaults*    defaults,
++	      const gchar* sender,
++	      const gchar* app_name,
++	      guint        id,
++	      const gchar* title,
++	      const gchar* body,
++	      const gchar* icon,
++	      GdkPixbuf*   pixbuf,
++	      gchar**      actions,
++	      gboolean     urgent,
++	      gboolean     resident)
++{
++	static gboolean watching = FALSE;
++	ActionWindow*   self = find_window (id);
++
++	load_style (defaults);
++
++	if (!watching)
++	{
++		watching = TRUE;
++		g_signal_connect (gdk_screen_get_default (), "monitors-changed",
++				  G_CALLBACK (on_screen_changed), NULL);
++		g_signal_connect (gdk_screen_get_default (), "size-changed",
++				  G_CALLBACK (on_screen_changed), NULL);
++	}
++
++	if (!self)
++	{
++		self = g_new0 (ActionWindow, 1);
++		self->defaults = defaults;
++		self->id = id;
++		self->sender = g_strdup (sender);
++		self->window = new_window (self);
++		/* an urgent one must not wait for a place */
++		windows = urgent ? g_list_prepend (windows, self)
++				 : g_list_append (windows, self);
++	}
++
++	else if (urgent && !self->urgent)
++	{
++		/* shown anew, at the top */
++		windows = g_list_remove (windows, self);
++		windows = g_list_prepend (windows, self);
++		gtk_widget_hide (self->window);
++	}
++
++	self->urgent = urgent;
++	self->resident = resident;
++	fill_window (self, app_name, title, body, icon, pixbuf, actions);
++	actions_layout ();
++}
++
++const gchar*
++actions_get_sender (guint id)
++{
++	ActionWindow* self = find_window (id);
++
++	return self ? self->sender : NULL;
++}
++
++void
++actions_remove (guint id,
++		guint reason)
++{
++	ActionWindow* self = find_window (id);
++
++	if (self)
++		remove_window (self, reason);
++}
++
++guint
++actions_count (void)
++{
++	return g_list_length (windows);
++}
+Index: notify-osd/src/actions.h
+===================================================================
+--- /dev/null
++++ notify-osd/src/actions.h
+@@ -0,0 +1,47 @@
++/*
++ * actions.h - windows for notifications that a person can answer
++ *
++ * Copyright 2026 Ubuntu Unity Life Support
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3, as published
++ * by the Free Software Foundation.
++ */
++
++#ifndef __ACTIONS_H
++#define __ACTIONS_H
++
++#include <gtk/gtk.h>
++
++#include "defaults.h"
++
++/* id: the number of the notification; a window with this number gets the new
++ * contents. actions: pairs of key and label. icon: used if pixbuf is NULL,
++ * may be NULL too. */
++void
++actions_show (Defaults*    defaults,
++	      const gchar* sender,
++	      const gchar* app_name,
++	      guint        id,
++	      const gchar* title,
++	      const gchar* body,
++	      const gchar* icon,
++	      GdkPixbuf*   pixbuf,
++	      gchar**      actions,
++	      gboolean     urgent,
++	      gboolean     resident);
++
++/* the sender of the notification with this number, NULL if there is none */
++const gchar*
++actions_get_sender (guint id);
++
++/* Takes the window away. reason: of the signal NotificationClosed, 0 for no
++ * signal. */
++void
++actions_remove (guint id,
++		guint reason);
++
++guint
++actions_count (void);
++
++#endif /* __ACTIONS_H */
+Index: notify-osd/src/dialog.c
+===================================================================
+--- notify-osd.orig/src/dialog.c
++++ /dev/null
+@@ -1,310 +0,0 @@
+-////////////////////////////////////////////////////////////////////////////////
+-//3456789 123456789 123456789 123456789 123456789 123456789 123456789 123456789
+-//      10        20        30        40        50        60        70        80
+-//
+-// notify-osd
+-//
+-// dialog.c - fallback to display when a notification is not spec-compliant
+-//
+-// Copyright 2009 Canonical Ltd.
+-//
+-// Authors:
+-//    Mirco "MacSlow" Mueller <mirco.mueller@canonical.com>
+-//    David Barth <david.barth@canonical.com>
+-//
+-// This program is free software: you can redistribute it and/or modify it
+-// under the terms of the GNU General Public License version 3, as published
+-// by the Free Software Foundation.
+-//
+-// This program is distributed in the hope that it will be useful, but
+-// WITHOUT ANY WARRANTY; without even the implied warranties of
+-// MERCHANTABILITY, SATISFACTORY QUALITY, or FITNESS FOR A PARTICULAR
+-// PURPOSE.  See the GNU General Public License for more details.
+-//
+-// You should have received a copy of the GNU General Public License along
+-// with this program.  If not, see <http://www.gnu.org/licenses/>.
+-//
+-////////////////////////////////////////////////////////////////////////////////
+-
+-#include "dialog.h"
+-
+-#include <gtk/gtk.h>
+-
+-#include "dbus.h"
+-#include "util.h"
+-
+-typedef struct _DialogInfo DialogInfo;
+-
+-struct _DialogInfo
+-{
+-	int    id;
+-	gchar* sender;
+-};
+-
+-static void
+-dialog_info_destroy (DialogInfo* dialog_info)
+-{
+-	if (!dialog_info)
+-		return;
+-
+-	g_free (dialog_info->sender);
+-	g_free (dialog_info);
+-}
+-
+-static void
+-handle_close (GtkWidget* dialog,
+-	      guint      response_id,
+-	      gpointer   user_data)
+-{
+-	DialogInfo* dialog_info = g_object_get_data (G_OBJECT (dialog),
+-						     "_dialog_info");
+-
+-	if (!dialog_info)
+-	{
+-		gtk_widget_destroy (GTK_WIDGET (dialog));
+-		return;
+-	}
+-
+-	dbus_send_close_signal (dialog_info->sender,
+-				dialog_info->id,
+-				2);
+-
+-	dialog_info_destroy (dialog_info);
+-	gtk_widget_destroy (GTK_WIDGET (dialog));
+-}
+-
+-static void
+-handle_response (GtkWidget*      button,
+-		 GdkEventButton* event,
+-		 GtkDialog*      dialog)
+-{
+-	gchar *action = g_object_get_data (G_OBJECT (button),
+-					   "_libnotify_action");
+-	DialogInfo *dialog_info = g_object_get_data (G_OBJECT (dialog),
+-					   "_dialog_info");
+-
+-	if (!dialog_info || !action)
+-	{
+-		gtk_widget_destroy (GTK_WIDGET (dialog));
+-		return;
+-	}
+-
+-	// send a "click" signal... <sigh>
+-	dbus_send_action_signal (dialog_info->sender,
+-				 dialog_info->id,
+-				 action);
+-
+-	dbus_send_close_signal (dialog_info->sender,
+-				dialog_info->id,
+-				3);
+-
+-	gtk_widget_destroy (GTK_WIDGET (dialog));
+-}
+-
+-static void
+-add_pathological_action_buttons (GtkWidget* dialog,
+-				 gchar**    actions)
+-{
+-	int i;
+-
+-
+-	for (i = 0; actions[i] != NULL; i += 2)
+-	{
+-		gchar *label = actions[i + 1];
+-
+-		if (label == NULL)
+-		{
+-			g_warning ("missing label for action \"%s\""
+-				   "; discarding the action",
+-				   actions[i]);
+-			break;
+-		}
+-
+-		if (g_strcmp0 (actions[i], "default") == 0)
+-			continue;
+-
+-		GtkWidget *button =
+-			gtk_dialog_add_button (GTK_DIALOG (dialog),
+-					       label,
+-					       i/2);
+-		g_object_set_data_full (G_OBJECT (button),
+-					"_libnotify_action",
+-					g_strdup (actions[i]),
+-					g_free);
+-		g_signal_connect (G_OBJECT (button),
+-				  "button-release-event",
+-				  G_CALLBACK (handle_response),
+-				  dialog);
+-	}
+-}
+-
+-void
+-fallback_dialog_show (Defaults*    d,
+-		      const gchar* sender,
+-		      const gchar* app_name,
+-		      int          id,
+-		      const gchar* title_text,
+-		      const gchar* _body_message,
+-		      gchar**      actions)
+-{
+-	GtkWidget* dialog;
+-	GtkWidget* hbox;
+-	GtkWidget* vbox;
+-	GtkWidget* title;
+-	GtkWidget* body;
+-	GtkWidget* image;
+-	gchar*     body_message = NULL;
+-	gchar*     new_body_message = NULL;
+-	guint      gap = EM2PIXELS (defaults_get_margin_size (d), d);
+-	gboolean   success = FALSE;
+-	GError*    error = NULL;
+-
+-	if (!IS_DEFAULTS (d) ||
+-	    !sender          ||
+-	    !app_name        ||
+-	    !title_text      ||
+-	    !_body_message   ||
+-	    !actions)
+-		return;
+-
+-	DialogInfo* dialog_info = g_new0 (DialogInfo, 1);
+-	if (!dialog_info)
+-		return;
+-
+-	dialog_info->id = id;
+-	dialog_info->sender = g_strdup(sender);
+-
+-	dialog = gtk_dialog_new ();
+-
+-	hbox = g_object_new (GTK_TYPE_BOX,
+-	                     "orientation", GTK_ORIENTATION_HORIZONTAL,
+-			     "spacing", gap,
+-			     "border-width", 12,
+-			     NULL);
+-
+-	// We deliberately use the gtk-dialog-warning icon rather than
+-	// the specified one to discourage people from trying to use
+-	// the notification system as a way of showing custom alert
+-	// dialogs.
+-	image = gtk_image_new_from_stock (GTK_STOCK_DIALOG_WARNING,
+-					  GTK_ICON_SIZE_DIALOG);
+-	gtk_misc_set_alignment (GTK_MISC (image), 0.5, 0.0);
+-	gtk_box_pack_start (GTK_BOX (hbox), image, FALSE, FALSE, 0);
+-
+-	vbox = g_object_new (GTK_TYPE_BOX,
+-	                     "orientation", GTK_ORIENTATION_VERTICAL,
+-			     NULL);
+-
+-	title = gtk_label_new (NULL);
+-	gtk_label_set_text (GTK_LABEL (title), title_text);
+-
+-	gtk_label_set_line_wrap (GTK_LABEL (title), TRUE);
+-
+-	body = gtk_label_new (NULL);
+-	body_message = filter_text (_body_message);
+-	if (body_message)
+-	{
+-		success = pango_parse_markup (body_message,
+-					      -1,
+-					      0,
+-					      NULL,
+-					      &new_body_message,
+-					      NULL,
+-					      &error);
+-
+-		if (error && !success)
+-		{
+-			g_warning ("fallback_dialog_show(): Got error \"%s\"\n",
+-		        	   error->message);
+-			g_error_free (error);
+-			error = NULL;
+-		}
+-	}
+-
+-	if (new_body_message)
+-	{
+-		gtk_label_set_text (GTK_LABEL (body), new_body_message);
+-		g_free (new_body_message);
+-	}
+-	else
+-		gtk_label_set_text (GTK_LABEL (body), body_message);
+-
+-	g_free (body_message);
+-
+-	gtk_label_set_line_wrap (GTK_LABEL (body), TRUE);
+-
+-	gtk_misc_set_alignment (GTK_MISC (title), 0.0, 0.0);
+-	gtk_box_pack_start (GTK_BOX (vbox), title, TRUE, TRUE, 0);
+-
+-	gtk_misc_set_alignment (GTK_MISC (body), 0.0, 0.0);
+-	gtk_box_pack_start (GTK_BOX (vbox), body, TRUE, TRUE, 0);
+-
+-	gtk_container_add (GTK_CONTAINER (hbox), vbox);
+-
+-	gtk_container_add (GTK_CONTAINER (
+-				   gtk_dialog_get_content_area (
+-					   GTK_DIALOG (dialog))),
+-			   hbox);
+-
+-	gtk_container_set_border_width (GTK_CONTAINER (dialog), 2);
+-
+-	gtk_window_set_position (GTK_WINDOW (dialog),
+-				 GTK_WIN_POS_CENTER);
+-	gtk_window_set_default_size (GTK_WINDOW (dialog),
+-				     EM2PIXELS (defaults_get_bubble_width (d) * 1.2f, d),
+-				     -1);
+-	gtk_window_set_resizable (GTK_WINDOW (dialog), FALSE);
+-	gtk_window_set_title (GTK_WINDOW (dialog), app_name);
+-	gtk_window_set_urgency_hint (GTK_WINDOW (dialog), TRUE);
+-
+-	// is it a bad notification with actions?
+-	if (actions[0] != NULL)
+-		add_pathological_action_buttons (dialog, actions);
+-
+-	GtkButton *cancel = GTK_BUTTON (
+-		gtk_dialog_add_button (GTK_DIALOG (dialog),
+-				       GTK_STOCK_CANCEL,
+-				       GTK_RESPONSE_CANCEL));
+-	g_signal_connect_swapped (G_OBJECT (cancel),
+-				  "button-release-event",
+-				  G_CALLBACK (handle_close),
+-				  dialog);
+-	gtk_widget_set_can_default(GTK_WIDGET(cancel), FALSE);
+-
+-	g_signal_connect (G_OBJECT (dialog),
+-			  "response",
+-			  G_CALLBACK (handle_close),
+-			  dialog);
+-		
+-		
+-	GtkButton *ok = GTK_BUTTON (
+-		gtk_dialog_add_button (GTK_DIALOG (dialog),
+-				       GTK_STOCK_OK,
+-				       GTK_RESPONSE_OK));
+-	g_object_set_data_full (G_OBJECT (ok),
+-				"_libnotify_action",
+-				g_strdup ("default"),
+-				g_free);
+-	g_signal_connect (G_OBJECT (ok),
+-			  "button-release-event",
+-			  G_CALLBACK (handle_response),
+-			  dialog);
+-	gtk_widget_set_can_default(GTK_WIDGET(ok), FALSE);
+-
+-	g_object_set_data (G_OBJECT (dialog),
+-			   "_dialog_info",
+-			   dialog_info);
+-
+-	g_signal_connect (G_OBJECT (dialog),
+-			  "button-release-event",
+-			  G_CALLBACK (handle_response),
+-			  dialog);
+-
+-	gtk_window_set_focus (GTK_WINDOW (dialog),
+-			      NULL);
+-	gtk_window_set_default (GTK_WINDOW (dialog),
+-				NULL);
+-
+-	gtk_widget_show_all (dialog);
+-}
+-
+Index: notify-osd/src/dialog.h
+===================================================================
+--- notify-osd.orig/src/dialog.h
++++ /dev/null
+@@ -1,49 +0,0 @@
+-////////////////////////////////////////////////////////////////////////////////
+-//3456789 123456789 123456789 123456789 123456789 123456789 123456789 123456789
+-//      10        20        30        40        50        60        70        80
+-//
+-// notify-osd
+-//
+-// dialog.h - fallback to display when a notification is not spec-compliant
+-//
+-// Copyright 2009 Canonical Ltd.
+-//
+-// Authors:
+-//    Mirco "MacSlow" Mueller <mirco.mueller@canonical.com>
+-//    David Barth <david.barth@canonical.com>
+-//
+-// Contributor(s):
+-//    Abhishek Mukherjee <abhishek.mukher.g@gmail.com> (append fixes, rev. 280)
+-//
+-// This program is free software: you can redistribute it and/or modify it
+-// under the terms of the GNU General Public License version 3, as published
+-// by the Free Software Foundation.
+-//
+-// This program is distributed in the hope that it will be useful, but
+-// WITHOUT ANY WARRANTY; without even the implied warranties of
+-// MERCHANTABILITY, SATISFACTORY QUALITY, or FITNESS FOR A PARTICULAR
+-// PURPOSE.  See the GNU General Public License for more details.
+-//
+-// You should have received a copy of the GNU General Public License along
+-// with this program.  If not, see <http://www.gnu.org/licenses/>.
+-//
+-////////////////////////////////////////////////////////////////////////////////
+-
+-#ifndef __DIALOG_H
+-#define __DIALOG_H
+-
+-#include <glib.h>
+-
+-#include "defaults.h"
+-
+-void
+-fallback_dialog_show (Defaults*    defaults,
+-		      const gchar* sender,
+-		      const gchar* app_name,
+-		      int          id,
+-		      const gchar* summary,
+-		      const gchar* body,
+-		      gchar**      actions);
+-
+-#endif // __DIALOG_H
+-
+Index: notify-osd/src/dnd.c
+===================================================================
+--- notify-osd.orig/src/dnd.c
++++ notify-osd/src/dnd.c
+@@ -292,6 +292,46 @@ dnd_dont_disturb_user_unlocked (void)
+ 		);
+ }
+ 
++gboolean
++dnd_has_fullscreen_window_at (gint x,
++			      gint y)
++{
++	gboolean       result = FALSE;
++	GdkScreen*     gdk_screen = gdk_screen_get_default ();
++	gint           monitor = gdk_screen_get_monitor_at_point (gdk_screen, x, y);
++	gint           scale = gdk_screen_get_monitor_scale_factor (gdk_screen, monitor);
++	WnckScreen*    screen = wnck_screen_get_default ();
++	WnckWorkspace* workspace;
++	GdkRectangle   place;
++	GList*         l;
++
++	gdk_screen_get_monitor_geometry (gdk_screen, monitor, &place);
++	place.x *= scale;
++	place.y *= scale;
++	place.width *= scale;
++	place.height *= scale;
++
++	wnck_screen_force_update (screen);
++	workspace = wnck_screen_get_active_workspace (screen);
++
++	for (l = wnck_screen_get_windows (screen); l && workspace && !result; l = l->next)
++	{
++		GdkRectangle window;
++
++		if (is_fullscreen_cb (l->data, workspace) != 0
++		    || !wnck_window_is_in_viewport (l->data, workspace))
++			continue;
++
++		wnck_window_get_geometry (l->data, &window.x, &window.y,
++					  &window.width, &window.height);
++		result = gdk_rectangle_intersect (&place, &window, NULL);
++	}
++#ifdef HAVE_WNCK_SHUTDOWN
++	wnck_shutdown ();
++#endif
++	return result;
++}
++
+ /* Tries to determine whether the user is in "do not disturb" mode */
+ gboolean
+ dnd_dont_disturb_user (void)
+Index: notify-osd/src/dnd.h
+===================================================================
+--- notify-osd.orig/src/dnd.h
++++ notify-osd/src/dnd.h
+@@ -53,6 +53,12 @@ dnd_is_screen_locked (void);
+ gboolean
+ dnd_dont_disturb_user_unlocked (void);
+ 
++/* TRUE if a full-screen window on the present viewport covers the monitor with
++ * this point (in the coordinates of GDK) */
++gboolean
++dnd_has_fullscreen_window_at (gint x,
++			      gint y);
++
+ typedef void (*DndActiveChangedFunc) (gboolean active, gpointer data);
+ 
+ void
+Index: notify-osd/src/notify-osd.xml
+===================================================================
+--- notify-osd.orig/src/notify-osd.xml
++++ notify-osd/src/notify-osd.xml
+@@ -20,6 +20,7 @@
+ 
+     <method name="CloseNotification">
+       <annotation name="org.freedesktop.DBus.GLib.CSymbol" value="stack_close_notification_handler"/>
++      <annotation name="org.freedesktop.DBus.GLib.Async" value=""/>
+       <arg type="u" name="id" direction="in" />
+     </method>
+ 
+Index: notify-osd/src/stack.c
+===================================================================
+--- notify-osd.orig/src/stack.c
++++ notify-osd/src/stack.c
+@@ -38,7 +38,7 @@
+ #include "stack.h"
+ #include "bubble.h"
+ #include "apport.h"
+-#include "dialog.h"
++#include "actions.h"
+ #include "dnd.h"
+ #include "log.h"
+ #include "picture.h"
+@@ -362,7 +362,8 @@ stack_alloc_id (Stack* self)
+ 		id = self->next_id++;
+ 	} while (id == 0
+ 		 || find_bubble_by_id (self, id)
+-		 || held_find (self->held, id));
++		 || held_find (self->held, id)
++		 || actions_get_sender (id));
+ 
+ 	return id;
+ }
+@@ -793,8 +794,8 @@ dialog_check_actions_and_timeout (gchar*
+ 			}
+ 
+ 			turn_into_dialog = TRUE;        
+-			g_debug ("notification request turned into a dialog "
+-				 "box, because it contains at least one action "
++			g_debug ("notification request turned into a "
++				 "window, because it contains at least one action "
+ 				 "callback (%s: \"%s\")",
+ 				 actions[i],
+ 				 actions[i+1]);
+@@ -803,8 +804,8 @@ dialog_check_actions_and_timeout (gchar*
+ 		if (timeout == 0)
+ 		{
+ 			turn_into_dialog = TRUE;
+-			g_debug ("notification request turned into a dialog "
+-				 "box, because of its infinite timeout");
++			g_debug ("notification request turned into a "
++				 "window, because of its infinite timeout");
+ 		}
+ 	}
+ 
+@@ -895,7 +896,8 @@ stack_notify_held (Stack*
+ 	if (live && g_strcmp0 (bubble_get_sender (live), sender) == 0)
+ 		return FALSE;
+ 
+-	if ((data = hints ? g_hash_table_lookup (hints, "image_data") : NULL))
++	if ((data = hints ? g_hash_table_lookup (hints, "image-data") : NULL)
++	    || (data = hints ? g_hash_table_lookup (hints, "image_data") : NULL))
+ 		pixbuf = process_dbus_icon_data (data);
+ 	else if (hint_string (hints, "image_path"))
+ 		icon_name = g_strdup (hint_string (hints, "image_path"));
+@@ -938,6 +940,81 @@ stack_notify_held (Stack*
+ 	return TRUE;
+ }
+ 
++/* TRUE if the caller has a notification window of this number */
++static gboolean
++is_own_window (guint                  id,
++	       DBusGMethodInvocation* context)
++{
++	gchar*   sender = dbus_g_method_get_sender (context);
++	gboolean result = g_strcmp0 (actions_get_sender (id), sender) == 0;
++
++	g_free (sender);
++	return result;
++}
++
++/* a notification that a person can answer; returns its number */
++static guint
++stack_show_actions (Stack*                 self,
++		    const gchar*           app_name,
++		    guint                  id,
++		    const gchar*           icon,
++		    const gchar*           summary,
++		    const gchar*           body,
++		    gchar**                actions,
++		    GHashTable*            hints,
++		    DBusGMethodInvocation* context)
++{
++	gchar*     sender = dbus_g_method_get_sender (context);
++	Bubble*    bubble = find_bubble_by_id (self, id);
++	HeldEntry* held = held_find (self->held, id);
++	GdkPixbuf* pixbuf = NULL;
++	GValue*    data;
++	gboolean   urgent;
++	gboolean   resident;
++
++	/* only the sender of a notification can replace it */
++	if (held && g_strcmp0 (held->sender, sender) == 0)
++		held_forget (self->held, id);
++	else if (bubble && g_strcmp0 (bubble_get_sender (bubble), sender) == 0)
++	{
++		if (bubble_is_visible (bubble))
++			/* it goes by itself soon, under a number nobody knows */
++			bubble_set_id (bubble, stack_alloc_id (self));
++		else
++			stack_pop_bubble_by_id (self, id);
++	}
++	else if (g_strcmp0 (actions_get_sender (id), sender) != 0)
++		id = 0;
++
++	if (id == 0)
++		id = stack_alloc_id (self);
++
++	data = hints ? g_hash_table_lookup (hints, "urgency") : NULL;
++	urgent = data && G_VALUE_HOLDS_UCHAR (data) && g_value_get_uchar (data) >= 2;
++	data = hints ? g_hash_table_lookup (hints, "resident") : NULL;
++	resident = data && G_VALUE_HOLDS_BOOLEAN (data) && g_value_get_boolean (data);
++
++	if ((data = hints ? g_hash_table_lookup (hints, "image-data") : NULL)
++	    || (data = hints ? g_hash_table_lookup (hints, "image_data") : NULL))
++		pixbuf = process_dbus_icon_data (data);
++	else if (hint_string (hints, "image-path"))
++		icon = hint_string (hints, "image-path");
++	else if (hint_string (hints, "image_path"))
++		icon = hint_string (hints, "image_path");
++	else if ((!icon || !*icon)
++		 && (data = hints ? g_hash_table_lookup (hints, "icon_data") : NULL))
++		pixbuf = process_dbus_icon_data (data);
++
++	actions_show (self->defaults, sender, app_name, id, summary, body,
++		      icon, pixbuf, actions, urgent, resident);
++
++	if (pixbuf)
++		g_object_unref (pixbuf);
++	g_free (sender);
++
++	return id;
++}
++
+ gboolean
+ stack_notify_handler (Stack*                 self,
+ 		      const gchar*           app_name,
+@@ -958,10 +1035,14 @@ stack_notify_handler (Stack*
+ 	gboolean   new_bubble = FALSE;
+ 	gboolean   turn_into_dialog;
+ 	guint      real_id;
++	guint      window_id = 0;
+ 	gchar     *sender;
+ 
+ 	// check max. allowed limit queue-size
+-	if (g_list_length (self->list) > MAX_STACK_SIZE)
++	if (g_list_length (self->list) > MAX_STACK_SIZE
++	    || (actions_count () >= MAX_STACK_SIZE
++		&& !is_own_window (id, context)
++		&& dialog_check_actions_and_timeout (actions, timeout)))
+ 	{
+ 		GError* error = NULL;
+ 
+@@ -981,17 +1062,8 @@ stack_notify_handler (Stack*
+ 	turn_into_dialog = dialog_check_actions_and_timeout (actions, timeout);
+ 	if (turn_into_dialog)
+ 	{
+-		// TODO: apport_report (app_name, summary, actions, timeout);
+-		gchar* sender = dbus_g_method_get_sender (context);
+-
+-		fallback_dialog_show (self->defaults,
+-				      sender,
+-				      app_name,
+-				      id,
+-				      summary,
+-				      body,
+-				      actions);
+-		g_free (sender);
++		id = stack_show_actions (self, app_name, id, icon, summary,
++					 body, actions, hints, context);
+ 		dbus_g_method_return (context, id);
+ 
+ 		return TRUE;
+@@ -999,9 +1071,24 @@ stack_notify_handler (Stack*
+ 
+ 	sender = dbus_g_method_get_sender (context);
+ 
++	// a plain notification in place of one with a window
++	if (actions_get_sender (id))
++	{
++		if (g_strcmp0 (actions_get_sender (id), sender) == 0)
++		{
++			actions_remove (id, 0);
++			window_id = id;
++		}
++		else
++			id = 0;
++	}
++
+ 	if (stack_notify_held (self, app_name, &id, icon, summary, body,
+ 			       hints, sender, context))
+ 	{
++		/* held under a new number */
++		if (window_id)
++			dbus_send_close_signal (sender, window_id, 3);
+ 		g_free (sender);
+ 		return TRUE;
+ 	}
+@@ -1123,7 +1210,8 @@ stack_notify_handler (Stack*
+ 
+ 	if (hints)
+ 	{
+-		if ((data = (GValue*) g_hash_table_lookup (hints, "image_data")))
++		if ((data = (GValue*) g_hash_table_lookup (hints, "image-data"))
++		    || (data = (GValue*) g_hash_table_lookup (hints, "image_data")))
+ 		{
+ 			g_debug("Using image_data hint\n");
+ 			pixbuf = process_dbus_icon_data (data);
+@@ -1199,14 +1287,21 @@ stack_notify_handler (Stack*
+ }
+ 
+ gboolean
+-stack_close_notification_handler (Stack*   self,
+-				  guint    id,
+-				  GError** error)
++stack_close_notification_handler (Stack*                 self,
++				  guint                  id,
++				  DBusGMethodInvocation* context)
+ {
++	gchar* sender = dbus_g_method_get_sender (context);
++
+ 	if (id == 0)
+ 		g_warning ("%s(): notification id == 0, likely wrong\n",
+ 			   G_STRFUNC);
+ 
++	if (g_strcmp0 (actions_get_sender (id), sender) == 0)
++		actions_remove (id, 3);
++	g_free (sender);
++	dbus_g_method_return (context);
++
+ 	if (held_close (self->held, id, HELD_REASON_CLOSED))
+ 		return TRUE;
+ 
+Index: notify-osd/src/stack.h
+===================================================================
+--- notify-osd.orig/src/stack.h
++++ notify-osd/src/stack.h
+@@ -115,9 +115,9 @@ stack_notify_handler (Stack*
+ 		      DBusGMethodInvocation* context);
+ 
+ gboolean
+-stack_close_notification_handler (Stack*   self,
+-				  guint    id,
+-				  GError** error);
++stack_close_notification_handler (Stack*                 self,
++				  guint                  id,
++				  DBusGMethodInvocation* context);
+ 
+ gboolean
+ stack_get_capabilities (Stack*   self,
+Index: notify-osd/tests/Makefile.am
+===================================================================
+--- notify-osd.orig/tests/Makefile.am
++++ notify-osd/tests/Makefile.am
+@@ -26,7 +26,7 @@ GCOV_CFLAGS = -fprofile-arcs -ftest-cove
+ test_modules_SOURCES =						\
+ 	$(top_srcdir)/src/bubble.c				\
+ 	$(top_srcdir)/src/defaults.c				\
+-	$(top_srcdir)/src/dialog.c				\
++	$(top_srcdir)/src/actions.c				\
+ 	$(top_srcdir)/src/notification.c			\
+ 	$(top_srcdir)/src/observer.c				\
+ 	$(top_srcdir)/src/stack.c				\
+Index: notify-osd/po/ru.po
+===================================================================
+--- notify-osd.orig/po/ru.po
++++ notify-osd/po/ru.po
+@@ -21,3 +21,16 @@ msgid_plural "%d notifications while the
+ msgstr[0] "%d уведомление, пока экран был заблокирован"
+ msgstr[1] "%d уведомления, пока экран был заблокирован"
+ msgstr[2] "%d уведомлений, пока экран был заблокирован"
++
++#: src/actions.c
++msgid "Close"
++msgstr "Закрыть"
++
++#. how many notifications wait for a place on the screen
++#: src/actions.c
++#, c-format
++msgid "%d more"
++msgid_plural "%d more"
++msgstr[0] "ещё %d"
++msgstr[1] "ещё %d"
++msgstr[2] "ещё %d"
+Index: notify-osd/po/LINGUAS
+===================================================================
+--- notify-osd.orig/po/LINGUAS
++++ notify-osd/po/LINGUAS
+@@ -1 +1 @@
+-ru
++ru uk
+Index: notify-osd/po/uk.po
+===================================================================
+--- /dev/null
++++ notify-osd/po/uk.po
+@@ -0,0 +1,36 @@
++# Ukrainian translation of notify-osd's own messages.
++# This file is distributed under the same license as the notify-osd package.
++msgid ""
++msgstr ""
++"Project-Id-Version: notify-osd\n"
++"Report-Msgid-Bugs-To: https://github.com/Ubuntu-Unity-LifeSupport/notify-osd/issues\n"
++"POT-Creation-Date: 2026-12-29 21:50+0000\n"
++"PO-Revision-Date: 2026-12-29 21:50+0000\n"
++"Last-Translator: Ubuntu Unity Life Support <mihail.rozshko@gmail.com>\n"
++"Language-Team: Ukrainian\n"
++"Language: uk\n"
++"MIME-Version: 1.0\n"
++"Content-Type: text/plain; charset=UTF-8\n"
++"Content-Transfer-Encoding: 8bit\n"
++"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
++
++#: src/held.c
++#, c-format
++msgid "%d notification while the screen was locked"
++msgid_plural "%d notifications while the screen was locked"
++msgstr[0] "%d сповіщення, поки екран був заблокований"
++msgstr[1] "%d сповіщення, поки екран був заблокований"
++msgstr[2] "%d сповіщень, поки екран був заблокований"
++
++#: src/actions.c
++msgid "Close"
++msgstr "Закрити"
++
++#. how many notifications wait for a place on the screen
++#: src/actions.c
++#, c-format
++msgid "%d more"
++msgid_plural "%d more"
++msgstr[0] "ще %d"
++msgstr[1] "ще %d"
++msgstr[2] "ще %d"

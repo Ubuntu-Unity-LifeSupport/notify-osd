@@ -1,2 +1,3 @@
 debian/notify-osd.desktop etc/xdg/autostart
 debian/notify-osd-unity.desktop etc/xdg/autostart
+debian/applications/notify-osd.desktop usr/share/applications

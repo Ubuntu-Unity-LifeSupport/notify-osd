@@ -3,3 +3,4 @@
 0003-Don-t-quit-after-500-notifications.patch
 0004-Drop-a-bubble-s-animation-handlers-with-the-bubble.patch
 0005-Check-the-size-of-a-picture-and-free-it-after-use.patch
+0006-Show-notifications-with-actions-as-notification-windows.patch

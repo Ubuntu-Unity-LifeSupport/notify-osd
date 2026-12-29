@@ -1,3 +1,21 @@
+notify-osd (0.9.35+20.04.20191129-3+unity5) resolute; urgency=medium
+
+  * Notifications with buttons, and those that stay until they are
+    answered, are now windows in the look of the notification bubbles
+    under the place of the bubbles, instead of old dialog boxes in the
+    middle of the screen. They do not take the keyboard, so that typing
+    in another window can't answer them by accident; only an urgent one
+    over a full-screen window does, as before. With the keyboard they are
+    reached with Alt+Tab and Tab. Long texts can be scrolled
+    (d/patches/0006, UNITY-20261223-013).
+  * Add a hidden desktop file, which gives these windows a name and an
+    icon in the switcher.
+  * Show the picture of a notification also if it comes under the newer
+    name image-data.
+  * Add a Ukrainian translation.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 29 Dec 2026 21:45:47 +0000
+
 notify-osd (0.9.35+20.04.20191129-3+unity4) resolute; urgency=medium
 
   * Check the size of a picture that comes with a notification, and free

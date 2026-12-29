@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notifications
+Name[ru]=Уведомления
+Name[uk]=Сповіщення
+Comment=Messages that wait for an answer
+Comment[ru]=Сообщения, которые ждут ответа
+Comment[uk]=Повідомлення, які чекають на відповідь
+Exec=/usr/libexec/notify-osd
+Icon=dialog-information
+StartupWMClass=Notify-osd
+NoDisplay=true
