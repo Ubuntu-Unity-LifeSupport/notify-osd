@@ -31,3 +31,5 @@ execute_after_dh_install:
 	rm debian/notify-osd/usr/share/dbus-1/services/org.freedesktop.Notifications.service
 	rmdir debian/notify-osd/usr/share/dbus-1/services/
 	rmdir debian/notify-osd/usr/share/dbus-1/
+	install -D -m 644 debian/autostart-restart.conf \
+		'debian/notify-osd/usr/lib/systemd/user/app-notify\x2dosd\x2dunity@autostart.service.d/50-restart.conf'

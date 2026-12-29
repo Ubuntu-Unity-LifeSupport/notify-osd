@@ -1,0 +1,93 @@
+Description: Don't quit after 500 notifications
+ notify-osd ended itself once 500 notifications had been numbered, to give
+ leaked memory back, and relied on D-Bus activation to be started again. The
+ package has not had the activation file since 0.9.32-1, so the session had no
+ notifications and no volume or brightness bubbles from then on.
+Author: NeiroNext <mihail.rozshko@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-29
+Index: notify-osd/src/stack.c
+===================================================================
+--- notify-osd.orig/src/stack.c
++++ notify-osd/src/stack.c
+@@ -44,11 +44,8 @@
+ 
+ G_DEFINE_TYPE (Stack, stack, G_TYPE_OBJECT);
+ 
+-#define FORCED_SHUTDOWN_THRESHOLD 500
+-
+ /* fwd declaration */
+ void close_handler (GObject* n, Stack*  stack);
+-gboolean _arm_forced_quit (gpointer data);
+ static void stack_hold_bubble (Stack* self, Bubble* bubble);
+ static void stack_fold_summary (Stack* self, Bubble* bubble);
+ static void stack_close_later (const gchar* sender, guint id);
+@@ -366,14 +363,6 @@ stack_alloc_id (Stack* self)
+ 		 || find_bubble_by_id (self, id)
+ 		 || held_find (self->held, id));
+ 
+-	if (id >= FORCED_SHUTDOWN_THRESHOLD && !self->forced_quit_armed)
+-	{
+-		self->forced_quit_armed = TRUE;
+-		g_timeout_add (defaults_get_on_screen_timeout (self->defaults),
+-			       _arm_forced_quit,
+-			       (gpointer) self);
+-	}
+-
+ 	return id;
+ }
+ 
+@@ -816,31 +805,6 @@ dialog_check_actions_and_timeout (gchar*
+ 	return turn_into_dialog;
+ }
+ 
+-// FIXME: a intnernal function used for the forcefully-shutdown work-around
+-// regarding mem-leaks
+-gboolean
+-_arm_forced_quit (gpointer data)
+-{
+-	Stack* stack = NULL;
+-
+-	// sanity check, "disarming" this forced quit
+-	if (!data)
+-		return FALSE;
+-
+-	stack = STACK (data);
+-
+-	// only forcefully quit if the queue is empty
+-	if (g_list_length (stack->list) == 0 && held_is_empty (stack->held))
+-	{
+-		gtk_main_quit ();
+-
+-		// I don't think this is ever reached :)
+-		return FALSE;
+-	}
+-
+-	return TRUE;
+-}
+-
+ static gboolean
+ hint_is_string (GHashTable*  hints,
+ 		const gchar* name,
+@@ -1225,9 +1189,6 @@ stack_notify_handler (Stack*
+ 
+ 	dbus_g_method_return (context, real_id);
+ 
+-	// the forced shutdown of the memory-leak work-around is armed by
+-	// stack_alloc_id() once ids reach FORCED_SHUTDOWN_THRESHOLD
+-
+ 	return TRUE;
+ }
+ 
+Index: notify-osd/src/stack.h
+===================================================================
+--- notify-osd.orig/src/stack.h
++++ notify-osd/src/stack.h
+@@ -74,7 +74,6 @@ struct _Stack
+ 	Bubble*   slots[2]; // NULL: vacant, non-NULL: occupied
+ 	Held*     held;
+ 	guint     held_poll_id;
+-	gboolean  forced_quit_armed;
+ };
+ 
+ /* class structure */
