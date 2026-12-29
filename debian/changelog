@@ -7,6 +7,9 @@ notify-osd (0.9.35+20.04.20191129-3+unity3) resolute; urgency=medium
   * Fix a crash when a bubble goes away while it is still fading in or out
     (d/patches/0004).
   * Start notify-osd again in the Unity session when it crashes.
+  * An update of this package does not end the running notify-osd any more,
+    which also left the session without notifications: drop
+    debian/notify-osd.postinst.
 
  -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 29 Dec 2026 18:19:12 +0000
 
